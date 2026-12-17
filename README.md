@@ -1,0 +1,390 @@
+# 基於 Zynq-7000 軟硬體協同設計的網路檔案完整性驗證系統（CRC32）— PL 端
+
+> 專案：`SAMBA_CRC32_PL`（由 `SAMBA_CRC32_PS` 另存，加入 PL 硬體加速）
+> 平台：ego-xz7（Zynq-7020）、Vivado 2018.3、PetaLinux 2018.3（Linux 4.14）
+> 組員：`TODO 學號 / 姓名`
+
+PS 端把 USB 隨身碟以 Samba 分享給區網電腦，並以 C 狀態機（INIT / SAFE / ALARM / UNTRUSTED）監控檔案是否被竄改。本 repo 是 **PL 端**：用 **AXI DMA（MM2S）** 從 DDR 讀檔案資料，經 **AXI4-Stream** 送進自製的 **CRC32 IP**（每 clock 4 bytes），算完以**中斷**通知 PS，取代 PS 端的軟體查表法。
+
+```
+檔案 (USB / Samba) ─> PS 記憶體 ─> crc32pl.ko ─> DMA buffer (DDR)
+                                                    │  S_AXI_HP0 (AXI Master)
+                                       axi_dma_0 MM2S
+                                                    │  AXI4-Stream 32-bit
+                                       crc32_axis_top_0 ──irq──> IRQ_F2P[1]
+                                                    │  AXI4-Lite (AXI Slave)
+                                       CRC_RESULT ─> crc32_guard_fsm
+```
+
+---
+
+## 1. Specifications
+
+### 1.1 功能
+- 計算任意長度資料（0 byte ~ 4 GB）的 IEEE 802.3 CRC-32，結果與 PS 端 `compute_crc32()` 完全相同。
+- 大檔案可分成多次 DMA 傳輸，**CRC 在 IP 內跨傳輸累積**，最後讀一次結果即可。
+- 每次 DMA 傳輸結束（TLAST）發出 level-high 中斷；PS 端以中斷等待，不需 polling。
+- 提供 byte / beat / clock 計數暫存器，用於 PPA 量測。
+
+### 1.2 CRC32 演算法規格（與 PS 端一致）
+| 參數 | 值 |
+|---|---|
+| 多項式 | 0x04C11DB7（reflected：**0xEDB88320**） |
+| Init | 0xFFFFFFFF |
+| RefIn / RefOut | true / true（每個 byte 低位元先處理） |
+| XorOut | 0xFFFFFFFF |
+| 檢查值 | `"123456789"` → **0xCBF43926** |
+
+### 1.3 規格
+| 項目 | 規格 |
+|---|---|
+| 運算吞吐量 | 4 bytes / clock（100 MHz 時 400 MB/s；50 MHz 時 200 MB/s） |
+| 資料介面 | AXI4-Stream slave 32-bit（TDATA、TKEEP、TLAST、TVALID、TREADY），TREADY 恆為 1 |
+| 控制介面 | AXI4-Lite slave 32-bit，接 `ps7_0_axi_periph` |
+| DMA | AXI DMA simple mode，只開 MM2S，32-bit，burst 16，長度暫存器 23 bit（單次最多 8 MB） |
+| 記憶體路徑 | `axi_dma_0/M_AXI_MM2S` → `S_AXI_HP0`（32-bit）→ DDR |
+| 中斷 | `crc32_axis_top_0/irq` → `xlconcat_0/In1` → IRQ_F2P[1]（GIC 62，DT `<0 30 4>`） |
+| Linux 介面 | `/dev/crc32pl`：`write()` 送資料、`ioctl()` / `read()` 取結果 |
+
+### 1.4 暫存器表（crc32_axis_top，AXI4-Lite）
+| Offset | 名稱 | R/W | 說明 |
+|---|---|---|---|
+| 0x00 | CTRL | R/W | bit0 `CLEAR`（寫 1：CRC = 0xFFFFFFFF、計數歸零、DONE 清除，自動回 0）；bit1 `IRQ_EN` |
+| 0x04 | STATUS | R / W1C | bit0 `BUSY`（傳輸中：第一個 beat 到 TLAST）；bit1 `DONE`（收到 TLAST，寫 1 清除並清中斷） |
+| 0x08 | CRC_RESULT | R | 自上次 CLEAR 以來所有 bytes 的 CRC32（= state ^ 0xFFFFFFFF） |
+| 0x0C | BYTE_CNT | R | 收到的 bytes 數（低 32 bit） |
+| 0x10 | BEAT_CNT | R | 收到的 stream beats 數 |
+| 0x14 | CYCLE_CNT | R | 傳輸期間的 clock 數（PPA 用） |
+| 0x18 | ID | R | 固定 0x43524333（"CRC3"） |
+
+`irq = IRQ_EN & DONE`
+
+AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENGTH (0x28)`，由 driver 直接操作。
+
+### 1.5 驗證方式
+| 層級 | 方法 | 比對對象 |
+|---|---|---|
+| RTL | `hw/tb/run_sim.py`（Icarus Verilog），testbench 模擬 DMA 的 TLAST / TKEEP / 隨機 TVALID 空檔 | Python `zlib.crc32` |
+| 實機 | `crc32bench -t`、`crc32bench /tmp/test_*.bin` | PS 端軟體查表法（同 `compute_crc32()`） |
+
+### 1.6 限制
+- AXI4-Stream 只支援 32-bit、TKEEP 需為「低位連續」的 bytes（AXI DMA 未開 DRE 時就是如此）。
+- DMA buffer 起始位址需 4-byte 對齊（driver 的 buffer 由 `dma_alloc_coherent` 配置，已對齊）。
+- 單次 DMA 傳輸 ≤ 8 MB（長度暫存器 23 bit）；driver 預設每次 1 MB，大檔案自動切段。
+- driver 同一時間只允許一個程式開啟 `/dev/crc32pl`（其他回傳 `EBUSY`）。
+- CYCLE_CNT 為 32 bit，在 100 MHz 下約 42 秒溢位（50 MB 只需約 0.13 秒，足夠）。
+
+---
+
+## 2. Analysis（Breakdown）
+
+| 模組 | 種類 | 工作 |
+|---|---|---|
+| `axi_dma_0` | Xilinx IP | **AXI Master**：從 DDR 讀資料（HP0），轉成 AXI4-Stream |
+| `crc32_axis_top` | 自製 RTL | AXI4-Stream 接收、AXI4-Lite 暫存器、計數器、中斷 |
+| └ `crc32_core` | 自製 RTL | 組合邏輯：一次處理 4 bytes（依 TKEEP 跳過無效 byte） |
+| `crc32pl.ko` | Linux driver | 配置 DMA buffer、切段、ping-pong、啟動 DMA、等中斷、讀結果 |
+| `pl_crc32.h` | C 函式庫 | 給 PS 狀態機呼叫的 `pl_crc32_file()` / `pl_crc32_buf()`，以及軟體版 `sw_crc32()` |
+| `crc32bench` | 測試程式 | 1KB / 1MB / 50MB：SW vs PL 時間、CPU 佔用率、結果比對 |
+
+為什麼用 AXI DMA + AXI4-Stream：CRC 是「一路往下讀」的串流運算，不需要隨機存取；AXI DMA 負責 AXI Master 的 burst / 4KB 邊界等細節，自製 IP 只需處理串流，兩週內可完成且容易驗證。
+
+---
+
+## 3. Design
+
+### 3.1 Block Design 連接
+
+```mermaid
+flowchart LR
+  subgraph PS[processing_system7_0]
+    GP0[M_AXI_GP0]
+    HP0[S_AXI_HP0 32-bit]
+    F2P[IRQ_F2P 1:0]
+    DDR[(DDR)]
+  end
+  IC[ps7_0_axi_periph]
+  G0[axi_gpio_0<br/>3 buttons]
+  G1[axi_gpio_1<br/>status LED]
+  DMA[axi_dma_0<br/>MM2S only]
+  CRC[crc32_axis_top_0]
+  CC[xlconcat_0]
+  GP0 --> IC
+  IC --> G0
+  IC --> G1
+  IC -- S_AXI_LITE --> DMA
+  IC -- s_axi --> CRC
+  DMA -- M_AXI_MM2S --> HP0
+  HP0 --- DDR
+  DMA -- M_AXIS_MM2S --> CRC
+  G0 -- ip2intc_irpt --> CC
+  CRC -- irq --> CC
+  CC -- In0, In1 --> F2P
+```
+
+| 元件 | 位址（以 Address Editor 為準） | 中斷 |
+|---|---|---|
+| axi_gpio_0（按鈕） | 0x4120_0000 | xlconcat_0/In0 → IRQ_F2P[0]（GIC 61，`<0 29 4>`） |
+| axi_gpio_1（LED） | 0x4121_0000 | — |
+| axi_dma_0 S_AXI_LITE | 自動分配（通常 0x4040_0000） | 不使用 |
+| crc32_axis_top_0 s_axi | 自動分配（通常 0x43C0_0000） | xlconcat_0/In1 → IRQ_F2P[1]（GIC 62，`<0 30 4>`） |
+
+### 3.2 CRC32 IP 架構與時序
+
+```mermaid
+flowchart LR
+  AXIS[s_axis<br/>tdata/tkeep/tlast] --> CORE[crc32_core<br/>4 bytes 組合邏輯]
+  STATE[(crc_state<br/>32-bit)] --> CORE
+  CORE -->|每個 beat 更新| STATE
+  STATE -->|~state| RES[CRC_RESULT]
+  AXIS -->|tlast| DONE[DONE → irq]
+  AXIL[s_axi 暫存器] -->|CLEAR| STATE
+```
+
+每個時脈只要 `TVALID=1` 就收一個 beat：`state ← crc_core(state, TDATA, TKEEP)`。`crc_core` 依序處理 byte0（TDATA[7:0]，記憶體中的第一個 byte）到 byte3，每個 byte 做 8 次「右移、LSB=1 時 XOR 0xEDB88320」，綜合後是一個 XOR 網路，沒有額外延遲。
+
+### 3.3 IP 狀態（BUSY / DONE）
+
+```mermaid
+stateDiagram-v2
+  [*] --> IDLE: reset / CLEAR
+  IDLE --> IN_PKT: beat, TLAST=0
+  IDLE --> DONE: beat, TLAST=1
+  IN_PKT --> IN_PKT: beat, TLAST=0
+  IN_PKT --> DONE: beat, TLAST=1 / irq
+  DONE --> IDLE: STATUS 寫 1（W1C）
+  DONE --> IN_PKT: 下一次 DMA 的 beat
+```
+CLEAR 才會把 CRC 重設；DONE → 下一段傳輸時 CRC 繼續累積。
+
+### 3.4 Driver 流程（ping-pong）
+
+```mermaid
+sequenceDiagram
+  participant App as PS 程式
+  participant Drv as crc32pl.ko
+  participant DMA as axi_dma_0
+  participant CRC as crc32_axis_top_0
+  App->>Drv: ioctl(CLEAR)
+  Drv->>CRC: CTRL = IRQ_EN | CLEAR
+  App->>Drv: write(data, 50 MB)
+  loop 每 1 MB
+    Drv->>Drv: copy_from_user → buf[cur]（同時上一段還在 DMA）
+    Drv->>Drv: 等上一段的中斷
+    Drv->>DMA: SA = buf[cur]，LENGTH = n（開始傳輸）
+    DMA->>CRC: AXI4-Stream，最後一拍 TLAST
+    CRC-->>Drv: irq（DONE）→ W1C
+  end
+  App->>Drv: ioctl(GET)
+  Drv-->>App: crc、bytes、hw_cycles
+```
+
+### 3.5 APIs
+
+#### `int pl_crc32_file(const char *path, uint32_t *crc)`（給 PS 狀態機）
+| 項目 | 內容 |
+|---|---|
+| inputs | `path`：檔案路徑（例如 `/mnt/usb/xxx`） |
+| outputs | `*crc`：CRC32；回傳 0 成功、-1 失敗（檔案或 `/dev/crc32pl` 開不了） |
+| parameters | 每次讀檔 1 MB；driver 模組參數 `chunk_kb`（預設 1024） |
+| method | ① 開檔與 `/dev/crc32pl` ② `ioctl(CLEAR)` ③ 每讀 1 MB 就 `write()` 給 driver（driver 用 DMA 送進 IP）④ `ioctl(GET)` 等最後一段完成並讀 CRC_RESULT |
+| use case | 見下方 |
+
+```c
+#include "pl_crc32.h"
+uint32_t crc;
+if (pl_crc32_file("/mnt/usb/report.pdf", &crc) == 0 && crc != trusted_crc)
+    state = ALARM;                       /* 檔案被改了 */
+```
+
+#### `int pl_crc32_buf(const void *buf, size_t len, uint32_t *crc)`
+記憶體中的資料直接算：`pl_crc32_buf("123456789", 9, &crc)` → `crc = 0xCBF43926`。
+
+#### `uint32_t sw_crc32(const void *buf, size_t len)`
+PS 端軟體查表法（256 entries），作為比較基準。
+
+#### `/dev/crc32pl`（driver）
+| 操作 | 說明 |
+|---|---|
+| `open(O_RDWR)` | 同時只能一個；若帶 `O_TRUNC`（shell 的 `>`）會自動 CLEAR |
+| `write(fd, buf, len)` | 任意長度、可呼叫多次；driver 切成 `chunk_kb` 一段用 DMA 傳 |
+| `ioctl(CRC32PL_IOC_CLEAR)` | CRC 重設為初值、計數歸零 |
+| `ioctl(CRC32PL_IOC_GET, &res)` | 等最後一段完成，回傳 `crc`、`bytes`、`beats`、`hw_cycles`、`transfers`、`total_bytes` |
+| `read()` | 文字結果：`crc32=0xCBF43926 bytes=9 transfers=1 hw_cycles=3` |
+
+Shell 用法：
+```sh
+cat /mnt/usb/file.bin > /dev/crc32pl
+cat /dev/crc32pl
+```
+
+---
+
+## 4. Verification
+
+### 4.1 RTL 模擬（已完成，19/19 PASS）
+| 測試 | 目的 | Bytes | 每段 | TVALID 空檔 | 期待（zlib） | RTL | 結果 |
+|---|---|---|---|---|---|---|---|
+| check_123456789 | 標準檢查值 | 9 | 9 | 0% | 0xCBF43926 | 0xCBF43926 | PASS |
+| empty | 0 byte | 0 | – | – | 0x00000000 | 0x00000000 | PASS |
+| len1 / 2 / 3 / 5 / 7 | 最後一拍只有 1~3 bytes（TKEEP） | 1~7 | 1 段 | 0% | zlib | 相同 | PASS |
+| zeros_64 / ones_64 | 全 0、全 0xFF | 64 | 64 | 0% | 0x758D6336 / 0x0F6187BA | 相同 | PASS |
+| text_hello | 文字 + 空檔 | 30 | 30 | 20% | 0x237D8B0C | 0x237D8B0C | PASS |
+| rand_1KB_gap50 | 一半時間沒資料 | 1024 | 1024 | 50% | 0x45766BEA | 0x45766BEA | PASS |
+| chunks_4K_x1K | 跨 4 次 DMA 累積 | 4096 | 1024 | 10% | 0xFF0E763C | 0xFF0E763C | PASS |
+| chunks_odd_333 | 每段長度不是 4 的倍數 | 1000 | 333 | 25% | 0x6B0970D6 | 0x6B0970D6 | PASS |
+| chunks_64K_x4K | 17 段、最後 1 byte | 65537 | 4096 | 30% | 0x8E26D96F | 0x8E26D96F | PASS |
+| midclear | 先送垃圾資料再 CLEAR | 100 | 100 | 0% | 0xE9DBAD83 | 0xE9DBAD83 | PASS |
+
+每段結束都檢查：中斷有拉起、W1C 後中斷消失、BYTE_CNT 正確。完整表：[`docs/sim_results.md`](docs/sim_results.md)。
+
+另做 **mutation test**：把多項式改成 0xEDB88321 → 1/19 PASS；讓 IP 忽略 TKEEP[3] → 長度非 4 倍數的測試全部 FAIL。表示測試確實抓得到錯誤。
+
+### 4.2 量測用檔案的期待值
+`crc32bench -g /tmp` 產生的檔案內容固定（xorshift32），CRC 可先算好：
+
+| 檔案 | 大小 | 期待 CRC32 | 來源 |
+|---|---|---|---|
+| `test_1KB.bin` | 1,024 B | **0x4AC297AA** | zlib、C 查表法、RTL 模擬（256 cycles）三者一致 |
+| `test_1MB.bin` | 1,048,576 B | **0xE6568D53** | zlib、C 查表法、RTL 模擬（262,144 cycles）三者一致 |
+| `test_50MB.bin` | 52,428,800 B | **0xDD92ABBE** | zlib、C 查表法一致 |
+
+### 4.3 上板測試（期待 vs 量測）
+| 測試 | 指令 | 期待 | 量測 |
+|---|---|---|---|
+| driver 載入 | `dmesg \| grep crc32pl` | `CRC32 PL ready: /dev/crc32pl, ... irq NN, chunk 1024 KB x2` | `TODO` |
+| 中斷 | `cat /proc/interrupts \| grep crc32pl` | GIC 62，每次 DMA 傳輸 +1 | `TODO` |
+| 檢查值 | `crc32bench -t` | SW、PL 都是 0xCBF43926 | `TODO` |
+| 1KB | `crc32bench /tmp/test_1KB.bin` | 0x4AC297AA，Match ✅ | `TODO` |
+| 1MB | 同上 | 0xE6568D53，Match ✅ | `TODO` |
+| 50MB | 同上 | 0xDD92ABBE，Match ✅ | `TODO` |
+| Shell | `cat /tmp/test_1MB.bin > /dev/crc32pl; cat /dev/crc32pl` | `crc32=0xE6568D53 bytes=1048576` | `TODO` |
+
+---
+
+## 5. PPA（Bonus）
+
+### 5.1 Performance
+**理論值**：IP 每 clock 4 bytes；HP0 32-bit 同時鐘頻率，所以瓶頸對齊在 4 B/clock：
+
+| FCLK_CLK0 | IP 上限 | 50 MB 純硬體時間 |
+|---|---|---|
+| 100 MHz | 400 MB/s | ≈ 131 ms |
+| 50 MHz | 200 MB/s | ≈ 262 ms |
+
+**RTL 模擬**（256 KB、每段 64 KB）：TVALID 沒有空檔時 **4.000 B/clock**；20% 空檔時 3.207 B/clock，也就是 IP 本身不會拖慢，速度取決於 DMA / DDR 供資料的速度。
+
+**實機量測**（執行 `crc32bench -f <FCLK MHz> /tmp/test_*.bin` 後把表格貼上）：
+
+| 檔案 | SW 時間 | SW CPU % | PL 時間（端到端） | PL CPU % | PL 純硬體時間 | Speed-up |
+|---|---|---|---|---|---|---|
+| 1KB | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` |
+| 1MB | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` |
+| 50MB | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` |
+
+- **SW**：PS Cortex-A9 跑 256-entry 查表法（同 `compute_crc32()`）。
+- **PL 端到端**：包含 `copy_from_user` 到 DMA buffer、DMA、等中斷、讀結果。
+- **PL 純硬體**：`hw_cycles / FCLK`，只算 IP 收資料的時間。
+- **CPU %**：量測期間行程的 CPU 時間 / 經過時間。PL 版本等中斷時會睡眠，CPU 只花在複製資料；SW 版本 CPU 一直是 100%。
+- 預期：1KB 時 PL 反而較慢（系統呼叫、啟動 DMA、中斷的固定成本 > 計算時間），檔案越大 PL 優勢越明顯。這個「交叉點」可以作為報告分析重點。
+
+### 5.2 Area
+| 資源 | Yosys 估計（CRC32 IP 本身） | Vivado（CRC32 IP） | Vivado（axi_dma_0） | Zynq-7020 總量 |
+|---|---|---|---|---|
+| LUT | ≈ 319 | `TODO` | `TODO` | 53,200 |
+| FF | ≈ 169 | `TODO` | `TODO` | 106,400 |
+| BRAM | 0 | `TODO` | `TODO` | 140（36Kb） |
+
+Vivado：Open Implemented Design → Report Utilization → 依階層（Hierarchy）看 `crc32_axis_top_0`、`axi_dma_0`。
+
+### 5.3 Power
+Vivado：Report Power，記錄 Total On-Chip Power、PS7、以及 `crc32_axis_top_0` / `axi_dma_0` 的 Dynamic Power：`TODO`
+
+### 5.4 改進方向
+- driver 改用 `mmap` 讓程式直接把檔案讀進 DMA buffer，省掉一次 `copy_from_user`。
+- DMA 開 Scatter-Gather，一次送多段，減少中斷次數。
+- 64-bit HP + 8 bytes/clock 的 CRC 核心。
+
+---
+
+## 6. Code
+
+```
+crc32-pl/
+├── hw/
+│   ├── rtl/crc32_axis_top.v     # AXI4-Stream + AXI4-Lite + irq（自製 IP 頂層）
+│   ├── rtl/crc32_core.v         # 4 bytes/clock CRC32 組合邏輯
+│   ├── tb/tb_crc32.v            # testbench（模擬 AXI DMA MM2S）
+│   ├── tb/run_sim.py            # 自動回歸測試（對照 zlib.crc32）
+│   └── vivado/add_crc32_pl.tcl  # 在 SAMBA_CRC32_PL 的 BD 加入 DMA + CRC IP 並接線
+├── sw/linux/
+│   ├── driver/crc32_pl.c, crc32_pl_ioctl.h
+│   ├── app/crc32bench.c, pl_crc32.h
+│   └── petalinux/system-user.dtsi, crc32-nodes.dtsi
+├── scripts/add_to_petalinux.sh  # driver + app + device tree 加進 PetaLinux 並 build
+└── docs/sim_results.md
+```
+
+---
+
+## 7. 建置與執行步驟
+
+### 7.1 RTL 模擬
+```bash
+sudo apt install iverilog
+cd hw/tb && python3 run_sim.py          # 約 20 秒，19 項
+```
+
+### 7.2 Vivado（SAMBA_CRC32_PL）
+1. 開啟 `SAMBA_CRC32_PL` → Open Block Design。
+2. Tcl Console：`source <repo>/hw/vivado/add_crc32_pl.tcl`
+   - 加入 RTL、`crc32_axis_top_0`、`axi_dma_0`（只開 MM2S）
+   - 開 HP0（32-bit），接 GP0 / HP0 / AXI4-Stream
+   - `crc32_axis_top_0/irq` → `xlconcat_0/In1`
+3. 確認 Address Editor、`validate_bd_design` 沒有錯誤。
+4. Generate Bitstream → Export Hardware（include bitstream）。
+5. 記錄 Utilization、Power（5.2、5.3 節）。
+
+### 7.3 PetaLinux
+```bash
+mkdir -p ~/hw_crc32 && rm -f ~/hw_crc32/*.hdf
+cp <SAMBA_CRC32_PL>/<專案>.sdk/design_1_wrapper.hdf ~/hw_crc32/
+cd ~/crc32-pl
+./scripts/add_to_petalinux.sh <PS 端的 PetaLinux 專案> ~/hw_crc32
+```
+腳本會：匯入 hdf → 建立 `crc32pl` 模組與 `crc32bench` app（已存在則略過）→ 複製原始碼 → 在 `system-user.dtsi` **末尾追加** DMA / CRC 節點（保留 PS 端原本的 `crc32,btns-gpio` 等設定）→ build → 打包 BOOT.BIN。
+
+### 7.4 上板
+```sh
+dmesg | grep crc32pl
+crc32bench -t
+crc32bench -g /tmp
+crc32bench -f 100 /tmp/test_1KB.bin /tmp/test_1MB.bin /tmp/test_50MB.bin
+cat /proc/interrupts | grep crc32pl
+```
+`-f` 填 Vivado 裡 FCLK_CLK0 的實際頻率（MHz）。若 `dmesg` 顯示 `cannot allocate ... DMA buffers`，載入時改小：`insmod crc32pl.ko chunk_kb=256`，或在 bootargs 加 `cma=64M`。
+
+### 7.5 和 PS 狀態機整合
+把 `pl_crc32.h`、`crc32_pl_ioctl.h` 放進 `crc32_guard_fsm`，把原本的 `compute_crc32(buf, len)` 換成 `pl_crc32_buf(buf, len, &crc)`，或直接 `pl_crc32_file(path, &crc)`。若 `/dev/crc32pl` 開不了（例如 driver 沒載入），可以退回 `sw_crc32()`。
+
+---
+
+## 8. AI 使用紀錄（Bonus）
+| 項目 | AI 協助 | 人工確認 |
+|---|---|---|
+| 架構 | 依 PL 交接文件規劃 AXI DMA + AXI4-Stream IP、暫存器表、中斷 | 組員討論 |
+| RTL / testbench | 產生 Verilog 與 testbench、回歸腳本 | 19 項模擬 + mutation test |
+| Driver / app | `crc32_pl.c`（直接操作 AXI DMA、ping-pong）、`crc32bench`、`pl_crc32.h` | 上板量測 |
+| 文件 | README 架構、Mermaid 圖 | 組員校對 |
+
+對話連結：`TODO`
+
+---
+
+## 9. 遇到的問題與解決方法
+| 問題 | 原因 | 解法 |
+|---|---|---|
+| 檔案長度不是 4 的倍數 | 最後一個 stream beat 只有 1~3 bytes 有效 | 依 TKEEP 逐 byte 決定是否處理；模擬測試 1/2/3/5/7 bytes 與每段 333 bytes |
+| 50 MB 無法一次放進 DMA buffer | 連續實體記憶體（CMA）有限、DMA 長度暫存器 23 bit | driver 每 1 MB 一段，IP 跨段累積 CRC，只在 CLEAR 時重設 |
+| kernel 的 xilinx_dma driver 會搶走 axi_dma_0 | PetaLinux 預設開啟 dmaengine driver | `system-user.dtsi` 把 axi_dma_0 的 compatible 改成 `ego,axi-dma-raw` |
+| `TODO` 上板問題 | | |

@@ -1,0 +1,9 @@
+
+/* ---- CRC32 PL accelerator (added by add_to_petalinux.sh) ---- */
+&axi_dma_0 {
+	compatible = "ego,axi-dma-raw";   /* keep xilinx_dma from claiming it */
+};
+&crc32_axis_top_0 {
+	compatible = "ego,crc32-axis";
+	ego,dma = <&axi_dma_0>;
+};

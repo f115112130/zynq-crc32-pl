@@ -1,0 +1,51 @@
+#!/bin/bash
+# 把 CRC32 PL driver（crc32pl）、量測程式（crc32bench）、device tree 加進 PetaLinux 專案並 build
+# 用法：在本 repo 根目錄執行
+#   ./scripts/add_to_petalinux.sh [PetaLinux 專案路徑] [新 hdf 所在目錄]
+#   例：./scripts/add_to_petalinux.sh ~/SAMBA_CRC32_PL_linux ~/hw_crc32
+set -e
+
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+PROJ=${1:?請指定 PetaLinux 專案路徑}
+HDF_DIR=${2:-}
+
+# settings.sh 會把第 1 個參數當成安裝路徑，source 前先清空本腳本的參數
+set --
+source ~/petalinux/2018.3/settings.sh
+cd "$PROJ"
+
+if [ -n "$HDF_DIR" ]; then
+    echo "== 匯入硬體描述：$HDF_DIR =="
+    petalinux-config --get-hw-description="$HDF_DIR" --oldconfig
+fi
+
+MOD=project-spec/meta-user/recipes-modules/crc32pl
+APP=project-spec/meta-user/recipes-apps/crc32bench
+[ -d "$MOD" ] || petalinux-create -t modules --name crc32pl --enable
+[ -d "$APP" ] || petalinux-create -t apps --template c --name crc32bench --enable
+
+echo "== 複製原始碼 =="
+cp "$REPO/sw/linux/driver/crc32_pl.c"       "$MOD/files/crc32pl.c"
+cp "$REPO/sw/linux/driver/crc32_pl_ioctl.h" "$MOD/files/"
+cp "$REPO/sw/linux/app/crc32bench.c"        "$APP/files/"
+cp "$REPO/sw/linux/app/pl_crc32.h"          "$APP/files/"
+cp "$REPO/sw/linux/driver/crc32_pl_ioctl.h" "$APP/files/"
+grep -q crc32_pl_ioctl.h "$MOD/crc32pl.bb"    || echo 'SRC_URI += "file://crc32_pl_ioctl.h"' >> "$MOD/crc32pl.bb"
+grep -q pl_crc32.h       "$APP/crc32bench.bb" || echo 'SRC_URI += "file://pl_crc32.h file://crc32_pl_ioctl.h"' >> "$APP/crc32bench.bb"
+
+DTSI=project-spec/meta-user/recipes-bsp/device-tree/files/system-user.dtsi
+if ! grep -q "ego,crc32-axis" "$DTSI"; then
+    echo "== 在 system-user.dtsi 末尾加入 CRC32 / DMA 節點（保留原有內容）=="
+    cat "$REPO/sw/linux/petalinux/crc32-nodes.dtsi" >> "$DTSI"
+fi
+
+echo "== petalinux-build =="
+petalinux-build
+petalinux-package --boot --fsbl images/linux/zynq_fsbl.elf --fpga images/linux/system.bit --u-boot --force
+
+echo "== 自動產生的節點 =="
+grep -B1 -A9 -E "crc32_axis_top_0|axi_dma_0:" components/plnx_workspace/device-tree/device-tree/pl.dtsi || \
+    echo "!! pl.dtsi 找不到 crc32_axis_top_0，請改用 system-user.dtsi 裡註解掉的完整節點"
+echo "== rootfs 內容檢查 =="
+tar tzf images/linux/rootfs.tar.gz | grep -E "crc32pl.ko|bin/crc32bench" || echo "!! rootfs 裡找不到 crc32pl.ko 或 crc32bench"
+echo "完成：把 images/linux/BOOT.BIN、image.ub 複製到 SD 卡"

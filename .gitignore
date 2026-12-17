@@ -1,0 +1,4 @@
+hw/tb/build/
+__pycache__/
+*.ko
+*.o

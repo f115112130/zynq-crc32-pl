@@ -1,0 +1,42 @@
+/include/ "system-conf.dtsi"
+/ {
+};
+
+/*
+ * Keep the PS team's existing overrides here, e.g.
+ *   &axi_gpio_0 { compatible = "crc32,btns-gpio"; };
+ *   &axi_gpio_1 { compatible = "crc32,statusled"; };
+ */
+
+/*
+ * AXI DMA is driven directly (simple mode) by crc32_pl.ko.
+ * Change its compatible so the kernel's xilinx_dma driver does NOT claim it.
+ */
+&axi_dma_0 {
+	compatible = "ego,axi-dma-raw";
+};
+
+/*
+ * CRC32 IP: reg / interrupts come from the generated pl.dtsi
+ * (crc32 irq = xlconcat_0/In1 = IRQ_F2P[1] -> <0 30 4>).
+ */
+&crc32_axis_top_0 {
+	compatible = "ego,crc32-axis";
+	ego,dma = <&axi_dma_0>;
+};
+
+/*
+ * If pl.dtsi has no crc32_axis_top_0 node (DTG may skip RTL module
+ * references), delete the block above and use this one instead.
+ * Fix reg to the Address Editor value.
+ *
+ * &amba_pl {
+ *	crc32@43c00000 {
+ *		compatible = "ego,crc32-axis";
+ *		reg = <0x43c00000 0x10000>;
+ *		interrupt-parent = <&intc>;
+ *		interrupts = <0 30 4>;
+ *		ego,dma = <&axi_dma_0>;
+ *	};
+ * };
+ */
