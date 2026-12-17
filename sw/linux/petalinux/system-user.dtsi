@@ -20,13 +20,13 @@
  * CRC32 IP: reg / interrupts come from the generated pl.dtsi
  * (crc32 irq = xlconcat_0/In1 = IRQ_F2P[1] -> <0 30 4>).
  */
-&crc32_axis_top_0 {
+&crc32_axis_0 {
 	compatible = "ego,crc32-axis";
 	ego,dma = <&axi_dma_0>;
 };
 
 /*
- * If pl.dtsi has no crc32_axis_top_0 node (DTG may skip RTL module
+ * If pl.dtsi has no crc32_axis_0 node (DTG may skip RTL module
  * references), delete the block above and use this one instead.
  * Fix reg to the Address Editor value.
  *

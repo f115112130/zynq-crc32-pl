@@ -2,3 +2,4 @@ hw/tb/build/
 __pycache__/
 *.ko
 *.o
+ip_repo/.pkg_tmp/

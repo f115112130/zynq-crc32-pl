@@ -6,21 +6,23 @@
 #   processing_system7_0, ps7_0_axi_periph, axi_gpio_0, axi_gpio_1,
 #   xlconcat_0 (In0 = axi_gpio_0 irq, In1 = free, dout -> IRQ_F2P[1:0])
 #
-# Usage: open SAMBA_CRC32_PL, Open Block Design, then in the Tcl Console:
-#   source <repo>/hw/vivado/add_crc32_pl.tcl
+# Usage: (1) package the IP once:  vivado -mode batch -source <repo>/hw/vivado/package_ip.tcl
+#        (2) open SAMBA_CRC32_PL, Open Block Design, then in the Tcl Console:
+#            source <repo>/hw/vivado/add_crc32_pl.tcl
+#        If ip_repo/crc32_axis_1.0 does not exist the RTL is added as a module
+#        reference instead (same cell name, same connections).
 # then Generate Bitstream -> File > Export > Export Hardware (include bitstream)
 #
 # Result:
 #   S_AXI_HP0 (32-bit) <- axi_dma_0/M_AXI_MM2S          (AXI Master: DDR read)
-#   axi_dma_0/M_AXIS_MM2S -> crc32_axis_top_0/s_axis    (AXI4-Stream)
-#   M_AXI_GP0 -> ps7_0_axi_periph -> axi_dma_0/S_AXI_LITE, crc32_axis_top_0/s_axi
-#   crc32_axis_top_0/irq -> xlconcat_0/In1 -> IRQ_F2P[1]  (GIC 62, DT <0 30 4>)
+#   axi_dma_0/M_AXIS_MM2S -> crc32_axis_0/s_axis    (AXI4-Stream)
+#   M_AXI_GP0 -> ps7_0_axi_periph -> axi_dma_0/S_AXI_LITE, crc32_axis_0/s_axi
+#   crc32_axis_0/irq -> xlconcat_0/In1 -> IRQ_F2P[1]  (GIC 62, DT <0 30 4>)
 # =============================================================================
 set here    [file dirname [file normalize [info script]]]
 set rtl_dir [file normalize [file join $here .. rtl]]
-
-add_files -norecurse [glob -directory $rtl_dir *.v]
-update_compile_order -fileset sources_1
+set ip_repo [file normalize [file join $here .. .. ip_repo]]
+set crc     crc32_axis_0
 
 set ps [get_bd_cells -filter {VLNV =~ "xilinx.com:ip:processing_system7:*"}]
 if {$ps eq ""} { error "processing_system7 not found in the open block design" }
@@ -47,15 +49,28 @@ set_property -dict [list \
     CONFIG.c_include_mm2s_dre        {0}  \
 ] $dma
 
-# ---- CRC32 IP (RTL module reference) -------------------------------------------
-create_bd_cell -type module -reference crc32_axis_top crc32_axis_top_0
+# ---- CRC32 IP: packaged IP from ip_repo (preferred) or RTL module reference ----
+if {[file exists [file join $ip_repo crc32_axis_1.0 component.xml]]} {
+    set repos [get_property ip_repo_paths [current_project]]
+    if {[lsearch -exact $repos $ip_repo] < 0} {
+        set_property ip_repo_paths [concat $repos [list $ip_repo]] [current_project]
+    }
+    update_ip_catalog -rebuild
+    create_bd_cell -type ip -vlnv ego:user:crc32_axis:1.0 $crc
+    puts "INFO: using packaged IP ego:user:crc32_axis:1.0"
+} else {
+    puts "WARNING: $ip_repo/crc32_axis_1.0 not found -> adding RTL as module reference"
+    add_files -norecurse [glob -directory $rtl_dir *.v]
+    update_compile_order -fileset sources_1
+    create_bd_cell -type module -reference crc32_axis_top $crc
+}
 
 # AXI4-Stream: DMA -> CRC
 connect_bd_intf_net [get_bd_intf_pins axi_dma_0/M_AXIS_MM2S] \
-                    [get_bd_intf_pins crc32_axis_top_0/s_axis]
+                    [get_bd_intf_pins crc32_axis_0/s_axis]
 
 # AXI4-Lite control (GP0 via ps7_0_axi_periph)
-foreach slv {/axi_dma_0/S_AXI_LITE /crc32_axis_top_0/s_axi} {
+foreach slv {/axi_dma_0/S_AXI_LITE /crc32_axis_0/s_axi} {
     apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
         Clk_master {Auto} Clk_slave {Auto} Clk_xbar {Auto} \
         Master "/$psn/M_AXI_GP0" Slave $slv intc_ip {/ps7_0_axi_periph} master_apm {0}] \
@@ -73,7 +88,7 @@ if {[get_property CONFIG.NUM_PORTS $cc] < 2} { set_property CONFIG.NUM_PORTS {2}
 if {[get_bd_nets -quiet -of_objects [get_bd_pins xlconcat_0/In1]] ne ""} {
     puts "WARNING: xlconcat_0/In1 is already connected - check the interrupt wiring by hand"
 } else {
-    connect_bd_net [get_bd_pins crc32_axis_top_0/irq] [get_bd_pins xlconcat_0/In1]
+    connect_bd_net [get_bd_pins crc32_axis_0/irq] [get_bd_pins xlconcat_0/In1]
 }
 
 assign_bd_address

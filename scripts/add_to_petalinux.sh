@@ -44,8 +44,8 @@ petalinux-build
 petalinux-package --boot --fsbl images/linux/zynq_fsbl.elf --fpga images/linux/system.bit --u-boot --force
 
 echo "== 自動產生的節點 =="
-grep -B1 -A9 -E "crc32_axis_top_0|axi_dma_0:" components/plnx_workspace/device-tree/device-tree/pl.dtsi || \
-    echo "!! pl.dtsi 找不到 crc32_axis_top_0，請改用 system-user.dtsi 裡註解掉的完整節點"
+grep -B1 -A9 -E "crc32_axis_0|axi_dma_0:" components/plnx_workspace/device-tree/device-tree/pl.dtsi || \
+    echo "!! pl.dtsi 找不到 crc32_axis_0，請改用 system-user.dtsi 裡註解掉的完整節點"
 echo "== rootfs 內容檢查 =="
 tar tzf images/linux/rootfs.tar.gz | grep -E "crc32pl.ko|bin/crc32bench" || echo "!! rootfs 裡找不到 crc32pl.ko 或 crc32bench"
 echo "完成：把 images/linux/BOOT.BIN、image.ub 複製到 SD 卡"

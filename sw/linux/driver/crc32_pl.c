@@ -357,6 +357,7 @@ static int crc32pl_remove(struct platform_device *pdev)
 
 static const struct of_device_id crc32pl_of_match[] = {
 	{ .compatible = "ego,crc32-axis" },
+	{ .compatible = "xlnx,crc32-axis-1.0" },   /* name generated from the packaged IP */
 	{ /* end */ }
 };
 MODULE_DEVICE_TABLE(of, crc32pl_of_match);

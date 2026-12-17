@@ -11,7 +11,7 @@ PS 端把 USB 隨身碟以 Samba 分享給區網電腦，並以 C 狀態機（IN
                                                     │  S_AXI_HP0 (AXI Master)
                                        axi_dma_0 MM2S
                                                     │  AXI4-Stream 32-bit
-                                       crc32_axis_top_0 ──irq──> IRQ_F2P[1]
+                                       crc32_axis_0 ──irq──> IRQ_F2P[1]
                                                     │  AXI4-Lite (AXI Slave)
                                        CRC_RESULT ─> crc32_guard_fsm
 ```
@@ -43,7 +43,7 @@ PS 端把 USB 隨身碟以 Samba 分享給區網電腦，並以 C 狀態機（IN
 | 控制介面 | AXI4-Lite slave 32-bit，接 `ps7_0_axi_periph` |
 | DMA | AXI DMA simple mode，只開 MM2S，32-bit，burst 16，長度暫存器 23 bit（單次最多 8 MB） |
 | 記憶體路徑 | `axi_dma_0/M_AXI_MM2S` → `S_AXI_HP0`（32-bit）→ DDR |
-| 中斷 | `crc32_axis_top_0/irq` → `xlconcat_0/In1` → IRQ_F2P[1]（GIC 62，DT `<0 30 4>`） |
+| 中斷 | `crc32_axis_0/irq` → `xlconcat_0/In1` → IRQ_F2P[1]（GIC 62，DT `<0 30 4>`） |
 | Linux 介面 | `/dev/crc32pl`：`write()` 送資料、`ioctl()` / `read()` 取結果 |
 
 ### 1.4 暫存器表（crc32_axis_top，AXI4-Lite）
@@ -81,7 +81,7 @@ AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENG
 | 模組 | 種類 | 工作 |
 |---|---|---|
 | `axi_dma_0` | Xilinx IP | **AXI Master**：從 DDR 讀資料（HP0），轉成 AXI4-Stream |
-| `crc32_axis_top` | 自製 RTL | AXI4-Stream 接收、AXI4-Lite 暫存器、計數器、中斷 |
+| `crc32_axis_top` | 自製 RTL，包成 IP `ego:user:crc32_axis:1.0`（BD 裡叫 `crc32_axis_0`） | AXI4-Stream 接收、AXI4-Lite 暫存器、計數器、中斷 |
 | └ `crc32_core` | 自製 RTL | 組合邏輯：一次處理 4 bytes（依 TKEEP 跳過無效 byte） |
 | `crc32pl.ko` | Linux driver | 配置 DMA buffer、切段、ping-pong、啟動 DMA、等中斷、讀結果 |
 | `pl_crc32.h` | C 函式庫 | 給 PS 狀態機呼叫的 `pl_crc32_file()` / `pl_crc32_buf()`，以及軟體版 `sw_crc32()` |
@@ -107,7 +107,7 @@ flowchart LR
   G0[axi_gpio_0<br/>3 buttons]
   G1[axi_gpio_1<br/>status LED]
   DMA[axi_dma_0<br/>MM2S only]
-  CRC[crc32_axis_top_0]
+  CRC[crc32_axis_0]
   CC[xlconcat_0]
   GP0 --> IC
   IC --> G0
@@ -127,7 +127,7 @@ flowchart LR
 | axi_gpio_0（按鈕） | 0x4120_0000 | xlconcat_0/In0 → IRQ_F2P[0]（GIC 61，`<0 29 4>`） |
 | axi_gpio_1（LED） | 0x4121_0000 | — |
 | axi_dma_0 S_AXI_LITE | 自動分配（通常 0x4040_0000） | 不使用 |
-| crc32_axis_top_0 s_axi | 自動分配（通常 0x43C0_0000） | xlconcat_0/In1 → IRQ_F2P[1]（GIC 62，`<0 30 4>`） |
+| crc32_axis_0 s_axi | 自動分配（通常 0x43C0_0000） | xlconcat_0/In1 → IRQ_F2P[1]（GIC 62，`<0 30 4>`） |
 
 ### 3.2 CRC32 IP 架構與時序
 
@@ -164,7 +164,7 @@ sequenceDiagram
   participant App as PS 程式
   participant Drv as crc32pl.ko
   participant DMA as axi_dma_0
-  participant CRC as crc32_axis_top_0
+  participant CRC as crc32_axis_0
   App->>Drv: ioctl(CLEAR)
   Drv->>CRC: CTRL = IRQ_EN | CLEAR
   App->>Drv: write(data, 50 MB)
@@ -295,10 +295,10 @@ cat /dev/crc32pl
 | FF | ≈ 169 | `TODO` | `TODO` | 106,400 |
 | BRAM | 0 | `TODO` | `TODO` | 140（36Kb） |
 
-Vivado：Open Implemented Design → Report Utilization → 依階層（Hierarchy）看 `crc32_axis_top_0`、`axi_dma_0`。
+Vivado：Open Implemented Design → Report Utilization → 依階層（Hierarchy）看 `crc32_axis_0`、`axi_dma_0`。
 
 ### 5.3 Power
-Vivado：Report Power，記錄 Total On-Chip Power、PS7、以及 `crc32_axis_top_0` / `axi_dma_0` 的 Dynamic Power：`TODO`
+Vivado：Report Power，記錄 Total On-Chip Power、PS7、以及 `crc32_axis_0` / `axi_dma_0` 的 Dynamic Power：`TODO`
 
 ### 5.4 改進方向
 - driver 改用 `mmap` 讓程式直接把檔案讀進 DMA buffer，省掉一次 `copy_from_user`。
@@ -316,7 +316,10 @@ crc32-pl/
 │   ├── rtl/crc32_core.v         # 4 bytes/clock CRC32 組合邏輯
 │   ├── tb/tb_crc32.v            # testbench（模擬 AXI DMA MM2S）
 │   ├── tb/run_sim.py            # 自動回歸測試（對照 zlib.crc32）
-│   └── vivado/add_crc32_pl.tcl  # 在 SAMBA_CRC32_PL 的 BD 加入 DMA + CRC IP 並接線
+│   └── vivado/
+│       ├── package_ip.tcl       # 把 RTL 包成 IP：ego:user:crc32_axis:1.0 → ip_repo/
+│       └── add_crc32_pl.tcl     # 在 SAMBA_CRC32_PL 的 BD 加入 DMA + CRC IP 並接線
+├── ip_repo/crc32_axis_1.0/      # （執行 package_ip.tcl 後產生）
 ├── sw/linux/
 │   ├── driver/crc32_pl.c, crc32_pl_ioctl.h
 │   ├── app/crc32bench.c, pl_crc32.h
@@ -335,17 +338,39 @@ sudo apt install iverilog
 cd hw/tb && python3 run_sim.py          # 約 20 秒，19 項
 ```
 
-### 7.2 Vivado（SAMBA_CRC32_PL）
+### 7.2 把 CRC32 包成 IP（一次就好）
+CRC32 RTL 以 Vivado IP Packager 包成正式 IP：**`ego:user:crc32_axis:1.0`**（IP Catalog → User Repository → UserIP →「CRC32 AXI4-Stream Accelerator」）。
+
+在虛擬機（`tim@tim-VirtualBox:~$`）：
+```bash
+source ~/Xilinx/Vivado/2018.3/settings64.sh
+cd ~/crc32-pl
+vivado -mode batch -source hw/vivado/package_ip.tcl
+ls ip_repo/crc32_axis_1.0          # component.xml、src/、xgui/
+```
+最後應印出 `bus interfaces: s_axi (aximm, slave)、s_axis (axis, slave)、aclk、aresetn、irq` 與 `IP packaged to ...`。
+
+<details><summary>用 GUI 手動包（腳本失敗時）</summary>
+
+1. Tools → Create and Package New IP → **Package a specified directory** → 選 `hw/rtl`。
+2. Identification：Vendor `ego`、Library `user`、Name `crc32_axis`、Version `1.0`。
+3. Ports and Interfaces：確認有 `s_axi`（AXI4-Lite slave）、`s_axis`（AXI4-Stream slave）、`aclk`、`aresetn`、`irq`（interrupt，LEVEL_HIGH）。
+4. Addressing and Memory：`s_axi` 有 memory map。
+5. Review and Package → Package IP，存到 `ip_repo/crc32_axis_1.0`。
+</details>
+
+### 7.3 Vivado（SAMBA_CRC32_PL）
 1. 開啟 `SAMBA_CRC32_PL` → Open Block Design。
 2. Tcl Console：`source <repo>/hw/vivado/add_crc32_pl.tcl`
-   - 加入 RTL、`crc32_axis_top_0`、`axi_dma_0`（只開 MM2S）
+   - 自動把 `ip_repo` 加進 IP Repository，放入 **`crc32_axis_0`**（ego:user:crc32_axis:1.0）與 `axi_dma_0`（只開 MM2S）
    - 開 HP0（32-bit），接 GP0 / HP0 / AXI4-Stream
-   - `crc32_axis_top_0/irq` → `xlconcat_0/In1`
+   - `crc32_axis_0/irq` → `xlconcat_0/In1`
+   - 若還沒執行 7.2，會改用 RTL module reference（cell 名稱和接線相同）
 3. 確認 Address Editor、`validate_bd_design` 沒有錯誤。
 4. Generate Bitstream → Export Hardware（include bitstream）。
 5. 記錄 Utilization、Power（5.2、5.3 節）。
 
-### 7.3 PetaLinux
+### 7.4 PetaLinux
 ```bash
 mkdir -p ~/hw_crc32 && rm -f ~/hw_crc32/*.hdf
 cp <SAMBA_CRC32_PL>/<專案>.sdk/design_1_wrapper.hdf ~/hw_crc32/
@@ -354,7 +379,7 @@ cd ~/crc32-pl
 ```
 腳本會：匯入 hdf → 建立 `crc32pl` 模組與 `crc32bench` app（已存在則略過）→ 複製原始碼 → 在 `system-user.dtsi` **末尾追加** DMA / CRC 節點（保留 PS 端原本的 `crc32,btns-gpio` 等設定）→ build → 打包 BOOT.BIN。
 
-### 7.4 上板
+### 7.5 上板
 ```sh
 dmesg | grep crc32pl
 crc32bench -t
@@ -364,7 +389,7 @@ cat /proc/interrupts | grep crc32pl
 ```
 `-f` 填 Vivado 裡 FCLK_CLK0 的實際頻率（MHz）。若 `dmesg` 顯示 `cannot allocate ... DMA buffers`，載入時改小：`insmod crc32pl.ko chunk_kb=256`，或在 bootargs 加 `cma=64M`。
 
-### 7.5 和 PS 狀態機整合
+### 7.6 和 PS 狀態機整合
 把 `pl_crc32.h`、`crc32_pl_ioctl.h` 放進 `crc32_guard_fsm`，把原本的 `compute_crc32(buf, len)` 換成 `pl_crc32_buf(buf, len, &crc)`，或直接 `pl_crc32_file(path, &crc)`。若 `/dev/crc32pl` 開不了（例如 driver 沒載入），可以退回 `sw_crc32()`。
 
 ---
