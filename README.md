@@ -86,6 +86,8 @@ AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENG
 | `crc32pl.ko` | Linux driver | 配置 DMA buffer、切段、ping-pong、啟動 DMA、等中斷、讀結果 |
 | `pl_crc32.h` | C 函式庫 | 給 PS 狀態機呼叫的 `pl_crc32_file()` / `pl_crc32_buf()`，以及軟體版 `sw_crc32()` |
 | `crc32bench` | 測試程式 | 1KB / 1MB / 50MB：SW vs PL 時間、CPU 佔用率、結果比對 |
+| `crc32-guard-fsm-pl` | user-space app | PS 版 `crc32-guard-fsm` 的 PL 版：狀態機不變，CRC 改由 PL 計算 |
+| `crc32-gpio-ctrl.ko` | Linux driver（PS 組員） | 按鈕中斷、LED 模式（PS / PL 版共用，不需修改） |
 
 為什麼用 AXI DMA + AXI4-Stream：CRC 是「一路往下讀」的串流運算，不需要隨機存取；AXI DMA 負責 AXI Master 的 burst / 4KB 邊界等細節，自製 IP 只需處理串流，兩週內可完成且容易驗證。
 
@@ -322,6 +324,7 @@ crc32-pl/
 ├── ip_repo/crc32_axis_1.0/      # （執行 package_ip.tcl 後產生）
 ├── sw/linux/
 │   ├── driver/crc32_pl.c, crc32_pl_ioctl.h
+│   ├── app/crc32-guard-fsm-pl.c # PL 版狀態機（由 PS 版修改）
 │   ├── app/crc32bench.c, pl_crc32.h
 │   └── petalinux/system-user.dtsi, crc32-nodes.dtsi
 ├── scripts/add_to_petalinux.sh  # driver + app + device tree 加進 PetaLinux 並 build
@@ -386,11 +389,36 @@ crc32bench -t
 crc32bench -g /tmp
 crc32bench -f 100 /tmp/test_1KB.bin /tmp/test_1MB.bin /tmp/test_50MB.bin
 cat /proc/interrupts | grep crc32pl
+crc32-guard-fsm-pl /dev/crc32_gpio /mnt/usb/test.txt both
 ```
 `-f` 填 Vivado 裡 FCLK_CLK0 的實際頻率（MHz）。若 `dmesg` 顯示 `cannot allocate ... DMA buffers`，載入時改小：`insmod crc32pl.ko chunk_kb=256`，或在 bootargs 加 `cma=64M`。
 
-### 7.6 和 PS 狀態機整合
-把 `pl_crc32.h`、`crc32_pl_ioctl.h` 放進 `crc32_guard_fsm`，把原本的 `compute_crc32(buf, len)` 換成 `pl_crc32_buf(buf, len, &crc)`，或直接 `pl_crc32_file(path, &crc)`。若 `/dev/crc32pl` 開不了（例如 driver 沒載入），可以退回 `sw_crc32()`。
+### 7.6 PL 版狀態機 `crc32-guard-fsm-pl`
+PS 組員的 `crc32-gpio-ctrl.ko`（按鈕、LED）**不用改**；`crc32-guard-fsm.c` 改成 [`sw/linux/app/crc32-guard-fsm-pl.c`](sw/linux/app/crc32-guard-fsm-pl.c)：
+
+| 項目 | PS 版 | PL 版 |
+|---|---|---|
+| 狀態機（INIT / SAFE / ALARM / UNTRUSTED）、按鈕 1/2/3、LED、基準值檔案 | — | **完全相同** |
+| CRC32 計算 | app 內 256-entry 查表法 | 檔案資料 `write()` 給 `/dev/crc32pl` → AXI DMA → CRC32 IP → `ioctl(GET)` 讀 CRC_RESULT |
+| 讀檔區塊 | 64 KB | 1 MB（減少系統呼叫與 DMA 啟動次數） |
+| 開機檢查 | — | 用 `"123456789"` 自我測試 IP（應為 0xCBF43926），失敗自動改用 PS 軟體版 |
+| Log | `[CRC32] ... CalcTime ... CRC=` | `[CRC32-PL] ... CalcTime ... HwTime ... DMA=傳輸次數 ... CRC=` |
+
+用法：
+```sh
+crc32-guard-fsm-pl                                   # 預設 /dev/crc32_gpio、/mnt/usb/test.txt、PL 計算
+crc32-guard-fsm-pl /dev/crc32_gpio /mnt/usb/test.txt both   # PL 與 PS 都算，印出是否一致與加速倍數（展示用）
+crc32-guard-fsm-pl /dev/crc32_gpio /mnt/usb/test.txt sw     # 只用 PS 軟體（對照組）
+```
+需要的 driver：`crc32-gpio-ctrl.ko`（`/dev/crc32_gpio`）、`crc32pl.ko`（`/dev/crc32pl`）。
+
+app 不直接存取 IP 的實體位址，因為 AXI DMA 需要「實體位址連續」的 buffer 和中斷，這兩件事只有 kernel driver 做得到；`crc32pl.ko` 負責操作 CRC32 IP（`crc32_axis_0`）與 AXI DMA 的暫存器，app 只用 `write()` / `ioctl()`。
+
+另外也修正 PS 版的一個顯示問題：比對成功時原本印 `%s -> SAFE` 用的是「已經改成 SAFE 之後」的狀態，所以從 UNTRUSTED 回來也會印成 `SAFE -> SAFE`；PL 版改成印出原本的狀態（例如 `UNTRUSTED -> SAFE`）。
+
+**模擬測試**：在開發機上以假裝置（按鈕事件從 FIFO 送入、`/dev/crc32pl` 以 zlib 模擬 driver 行為）跑過兩段展示流程（建立基準 → 修改 → ALARM → 按鈕 2 → 還原 → SAFE；修改 → ALARM → 按鈕 3 覆寫基準 → SAFE），狀態轉換與 CRC 皆正確；50 MB 檔案 `both` 模式 PL / PS 結果一致；拿掉 `/dev/crc32pl` 時會自動退回 PS 軟體版。實機時間請以上板量測為準。
+
+若想在別的程式直接呼叫，也可以用 `pl_crc32.h` 的 `pl_crc32_file(path, &crc)`。
 
 ---
 

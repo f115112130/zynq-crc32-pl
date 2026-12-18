@@ -5,7 +5,7 @@
 /*
  * Keep the PS team's existing overrides here, e.g.
  *   &axi_gpio_0 { compatible = "crc32,btns-gpio"; };
- *   &axi_gpio_1 { compatible = "crc32,statusled"; };
+ *   &axi_gpio_1 { compatible = "crc32,status-led"; };
  */
 
 /*
