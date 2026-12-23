@@ -328,7 +328,8 @@ crc32-pl/
 │   ├── driver/crc32_pl.c, crc32_pl_ioctl.h
 │   ├── app/crc32-guard-fsm-pl.c # PL 版狀態機（由 PS 版修改）
 │   ├── app/crc32bench.c, pl_crc32.h
-│   └── petalinux/system-user.dtsi, crc32-nodes.dtsi
+│   ├── ps_shared/crc32-gpio-ctrl.c  # PS 組員的按鈕 / LED driver（未修改，PS / PL 共用）
+│   └── petalinux/system-user.dtsi, crc32-nodes.dtsi, crc32-gpio-nodes.dtsi
 ├── scripts/add_to_petalinux.sh  # driver + app + device tree 加進 PetaLinux 並 build
 └── docs/sim_results.md
 ```
@@ -378,11 +379,14 @@ ls ip_repo/crc32_axis_1.0          # component.xml、src/、xgui/
 ### 7.4 PetaLinux
 ```bash
 mkdir -p ~/hw_crc32 && rm -f ~/hw_crc32/*.hdf
-cp <SAMBA_CRC32_PL>/<專案>.sdk/design_1_wrapper.hdf ~/hw_crc32/
+cp ~/Final_SAMBA_CRC32_PL/Final_SAMBA_CRC32_PL.sdk/design_1_wrapper.hdf ~/hw_crc32/
 cd ~/crc32-pl
-./scripts/add_to_petalinux.sh <PS 端的 PetaLinux 專案> ~/hw_crc32
+./scripts/add_to_petalinux.sh <PetaLinux 專案路徑> ~/hw_crc32
 ```
-腳本會：匯入 hdf → 建立 `crc32pl` 模組與 `crc32bench` app（已存在則略過）→ 複製原始碼 → 在 `system-user.dtsi` **末尾追加** DMA / CRC 節點（保留 PS 端原本的 `crc32,btns-gpio` 等設定）→ build → 打包 BOOT.BIN。
+- 專案路徑**不存在**時會自動建立新的 PetaLinux 專案（例：`~/crc32_pl_linux`），適合先單獨驗證 PL。
+- 給 **PS 組員的專案**時，會保留他原本的 driver、app、Samba 與 device tree，只追加 PL 的部分。
+
+腳本會：匯入 hdf → 建立 `crc32pl` 模組、`crc32bench`、`crc32-guard-fsm-pl`（已存在則略過）→ 專案裡沒有按鈕 / LED driver 時加入 PS 組員的 `crc32-gpio-ctrl`（`sw/linux/ps_shared/`）→ 在 `system-user.dtsi` **末尾追加**缺少的節點（`crc32,btns-gpio`、`crc32,status-led`、DMA、CRC32）→ build → 打包 BOOT.BIN。
 
 ### 7.5 上板
 ```sh

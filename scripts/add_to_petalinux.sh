@@ -2,7 +2,7 @@
 # 把 CRC32 PL driver（crc32pl）、量測程式（crc32bench）、PL 版狀態機（crc32-guard-fsm-pl）、device tree 加進 PetaLinux 專案並 build
 # 用法：在本 repo 根目錄執行
 #   ./scripts/add_to_petalinux.sh [PetaLinux 專案路徑] [新 hdf 所在目錄]
-#   例：./scripts/add_to_petalinux.sh ~/SAMBA_CRC32_PL_linux ~/hw_crc32
+#   例：./scripts/add_to_petalinux.sh ~/crc32_pl_linux ~/hw_crc32   （專案不存在會自動建立）
 set -e
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -12,6 +12,14 @@ HDF_DIR=${2:-}
 # settings.sh 會把第 1 個參數當成安裝路徑，source 前先清空本腳本的參數
 set --
 source ~/petalinux/2018.3/settings.sh
+
+# 專案不存在就建立新的（需要同時給 hdf 目錄）
+if [ ! -d "$PROJ/project-spec" ]; then
+    [ -n "$HDF_DIR" ] || { echo "新專案需要指定 hdf 目錄"; exit 1; }
+    echo "== 建立新的 PetaLinux 專案：$PROJ =="
+    mkdir -p "$(dirname "$PROJ")"
+    (cd "$(dirname "$PROJ")" && petalinux-create -t project --template zynq -n "$(basename "$PROJ")")
+fi
 cd "$PROJ"
 
 if [ -n "$HDF_DIR" ]; then
@@ -22,9 +30,15 @@ fi
 MOD=project-spec/meta-user/recipes-modules/crc32pl
 APP=project-spec/meta-user/recipes-apps/crc32bench
 FSM=project-spec/meta-user/recipes-apps/crc32-guard-fsm-pl
+GPIO=project-spec/meta-user/recipes-modules/crc32-gpio-ctrl
 [ -d "$MOD" ] || petalinux-create -t modules --name crc32pl --enable
 [ -d "$APP" ] || petalinux-create -t apps --template c --name crc32bench --enable
 [ -d "$FSM" ] || petalinux-create -t apps --template c --name crc32-guard-fsm-pl --enable
+# PS 組員的按鈕 / LED driver（專案裡還沒有才加；PS 組員的專案已經有就不動）
+if [ ! -d "$GPIO" ] && ! ls project-spec/meta-user/recipes-modules | grep -qi "gpio"; then
+    petalinux-create -t modules --name crc32-gpio-ctrl --enable
+    cp "$REPO/sw/linux/ps_shared/crc32-gpio-ctrl.c" "$GPIO/files/crc32-gpio-ctrl.c"
+fi
 
 echo "== 複製原始碼 =="
 cp "$REPO/sw/linux/driver/crc32_pl.c"       "$MOD/files/crc32pl.c"
@@ -39,6 +53,10 @@ grep -q crc32_pl_ioctl.h "$MOD/crc32pl.bb"    || echo 'SRC_URI += "file://crc32_
 grep -q pl_crc32.h       "$APP/crc32bench.bb" || echo 'SRC_URI += "file://pl_crc32.h file://crc32_pl_ioctl.h"' >> "$APP/crc32bench.bb"
 
 DTSI=project-spec/meta-user/recipes-bsp/device-tree/files/system-user.dtsi
+if ! grep -q "crc32,btns-gpio" "$DTSI"; then
+    echo "== 在 system-user.dtsi 加入按鈕 / LED 節點 =="
+    cat "$REPO/sw/linux/petalinux/crc32-gpio-nodes.dtsi" >> "$DTSI"
+fi
 if ! grep -q "ego,crc32-axis" "$DTSI"; then
     echo "== 在 system-user.dtsi 末尾加入 CRC32 / DMA 節點（保留原有內容）=="
     cat "$REPO/sw/linux/petalinux/crc32-nodes.dtsi" >> "$DTSI"

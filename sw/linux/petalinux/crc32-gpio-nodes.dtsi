@@ -1,0 +1,8 @@
+
+/* ---- PS team: buttons / status LED for crc32-gpio-ctrl.ko (added by add_to_petalinux.sh) ---- */
+&axi_gpio_0 {
+	compatible = "crc32,btns-gpio";
+};
+&axi_gpio_1 {
+	compatible = "crc32,status-led";
+};
