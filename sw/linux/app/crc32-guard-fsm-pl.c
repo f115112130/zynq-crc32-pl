@@ -38,7 +38,7 @@
 #define STATE_DIR_PATH     "/var/lib/crc32_guard"
 #define BASELINE_FILE_PATH "/var/lib/crc32_guard/baseline.crc32"
 #define IO_BUF_SIZE        (1024 * 1024)   /* PL：一次送 1 MB 給 DMA，減少系統呼叫 */
-#define PL_CLK_MHZ         100.0           /* FCLK_CLK0，用來把 hw_cycles 換算成時間 */
+#define PL_CLK_MHZ         50.0            /* FCLK_CLK0（Final_SAMBA_CRC32_PL = 50 MHz），用來把 hw_cycles 換算成時間 */
 
 /* LED 模式對應 crc32-gpio-ctrl.c: 0=熄滅, 1=恆亮, 2=閃爍 */
 enum led_mode {

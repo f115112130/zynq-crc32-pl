@@ -20,7 +20,7 @@ set rtl_dir  [file join $repo hw rtl]
 set ip_dir   [file join $repo ip_repo crc32_axis_1.0]
 set tmp_dir  [file join $repo ip_repo .pkg_tmp]
 # the package part does not limit use: supported families is set to all Zynq-7000
-set part     xc7z020clg400-1
+set part     xc7z020clg484-1
 
 file delete -force $ip_dir $tmp_dir
 file mkdir $ip_dir

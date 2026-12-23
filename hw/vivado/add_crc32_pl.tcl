@@ -4,7 +4,8 @@
 #
 # Precondition (from the PS hand-over): design_1 already contains
 #   processing_system7_0, ps7_0_axi_periph, axi_gpio_0, axi_gpio_1,
-#   xlconcat_0 (In0 = axi_gpio_0 irq, In1 = free, dout -> IRQ_F2P[1:0])
+#   xlconcat_0 (In0 = axi_gpio_0 irq, In1 = xlconstant_0 (0) placeholder or free,
+#               dout -> IRQ_F2P[1:0]); FCLK_CLK0 = 50 MHz, rst_ps7_0_50M
 #
 # Usage: (1) package the IP once:  vivado -mode batch -source <repo>/hw/vivado/package_ip.tcl
 #        (2) open SAMBA_CRC32_PL, Open Block Design, then in the Tcl Console:
@@ -85,8 +86,22 @@ apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
 
 # ---- interrupt: CRC done -> xlconcat_0/In1 -> IRQ_F2P[1] ----------------------
 if {[get_property CONFIG.NUM_PORTS $cc] < 2} { set_property CONFIG.NUM_PORTS {2} $cc }
-if {[get_bd_nets -quiet -of_objects [get_bd_pins xlconcat_0/In1]] ne ""} {
-    puts "WARNING: xlconcat_0/In1 is already connected - check the interrupt wiring by hand"
+# In the PS project In1 is tied to 0 by xlconstant_0 -> remove that placeholder
+set in1_net [get_bd_nets -quiet -of_objects [get_bd_pins xlconcat_0/In1]]
+if {$in1_net ne ""} {
+    set drv [get_bd_pins -quiet -of_objects $in1_net -filter {DIR == O}]
+    set drv_cell [get_bd_cells -quiet -of_objects $drv]
+    if {$drv_cell ne "" && [string match "*xlconstant*" [get_property VLNV $drv_cell]]} {
+        puts "INFO: removing placeholder [get_property NAME $drv_cell] on xlconcat_0/In1"
+        delete_bd_objs $in1_net
+        if {[llength [get_bd_nets -quiet -of_objects [get_bd_pins -of_objects $drv_cell]]] == 0} {
+            delete_bd_objs $drv_cell
+        }
+        set in1_net ""
+    }
+}
+if {$in1_net ne ""} {
+    puts "WARNING: xlconcat_0/In1 is already driven by something else - check the interrupt wiring by hand"
 } else {
     connect_bd_net [get_bd_pins crc32_axis_0/irq] [get_bd_pins xlconcat_0/In1]
 }

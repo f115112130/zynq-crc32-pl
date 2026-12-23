@@ -38,7 +38,7 @@ PS 端把 USB 隨身碟以 Samba 分享給區網電腦，並以 C 狀態機（IN
 ### 1.3 規格
 | 項目 | 規格 |
 |---|---|
-| 運算吞吐量 | 4 bytes / clock（100 MHz 時 400 MB/s；50 MHz 時 200 MB/s） |
+| 運算吞吐量 | 4 bytes / clock（本專案 FCLK_CLK0 = 50 MHz → 200 MB/s；100 MHz 時 400 MB/s） |
 | 資料介面 | AXI4-Stream slave 32-bit（TDATA、TKEEP、TLAST、TVALID、TREADY），TREADY 恆為 1 |
 | 控制介面 | AXI4-Lite slave 32-bit，接 `ps7_0_axi_periph` |
 | DMA | AXI DMA simple mode，只開 MM2S，32-bit，burst 16，長度暫存器 23 bit（單次最多 8 MB） |
@@ -291,6 +291,8 @@ cat /dev/crc32pl
 - 預期：1KB 時 PL 反而較慢（系統呼叫、啟動 DMA、中斷的固定成本 > 計算時間），檔案越大 PL 優勢越明顯。這個「交叉點」可以作為報告分析重點。
 
 ### 5.2 Area
+加入 PL 前（`Final_SAMBA_CRC32_PL` 目前只有 PS + 2 個 AXI GPIO，2026-12-16 build）的基準：**621 LUT、822 FF、0 BRAM；Total On-Chip Power 1.663 W（Dynamic 1.526 W、Static 0.137 W）；WNS +13.483 ns**。加入 DMA + CRC32 IP 後再量一次，差值就是 PL 加速器的成本。
+
 | 資源 | Yosys 估計（CRC32 IP 本身） | Vivado（CRC32 IP） | Vivado（axi_dma_0） | Zynq-7020 總量 |
 |---|---|---|---|---|
 | LUT | ≈ 319 | `TODO` | `TODO` | 53,200 |
@@ -387,11 +389,11 @@ cd ~/crc32-pl
 dmesg | grep crc32pl
 crc32bench -t
 crc32bench -g /tmp
-crc32bench -f 100 /tmp/test_1KB.bin /tmp/test_1MB.bin /tmp/test_50MB.bin
+crc32bench -f 50 /tmp/test_1KB.bin /tmp/test_1MB.bin /tmp/test_50MB.bin
 cat /proc/interrupts | grep crc32pl
 crc32-guard-fsm-pl /dev/crc32_gpio /mnt/usb/test.txt both
 ```
-`-f` 填 Vivado 裡 FCLK_CLK0 的實際頻率（MHz）。若 `dmesg` 顯示 `cannot allocate ... DMA buffers`，載入時改小：`insmod crc32pl.ko chunk_kb=256`，或在 bootargs 加 `cma=64M`。
+`-f` 填 Vivado 裡 FCLK_CLK0 的實際頻率（MHz）；`Final_SAMBA_CRC32_PL` 是 **50 MHz**。若 `dmesg` 顯示 `cannot allocate ... DMA buffers`，載入時改小：`insmod crc32pl.ko chunk_kb=256`，或在 bootargs 加 `cma=64M`。
 
 ### 7.6 PL 版狀態機 `crc32-guard-fsm-pl`
 PS 組員的 `crc32-gpio-ctrl.ko`（按鈕、LED）**不用改**；`crc32-guard-fsm.c` 改成 [`sw/linux/app/crc32-guard-fsm-pl.c`](sw/linux/app/crc32-guard-fsm-pl.c)：
