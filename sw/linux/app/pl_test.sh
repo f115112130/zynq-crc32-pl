@@ -29,10 +29,22 @@ ok()   { echo "  [OK]   $*"; }
 warn() { echo "  [WARN] $*"; }
 fail() { echo "  [FAIL] $*"; }
 ts()   { date +%Y%m%d_%H%M%S; }
+# 沒掛上隨身碟時 /mnt/usb 只是 RAM 裡的資料夾，量到的會是記憶體速度
+need_usb() {
+    grep -q " $USB_DIR " /proc/mounts && return 0
+    [ "${ALLOW_RAM:-0}" = "1" ] && { warn "$USB_DIR 沒有掛載隨身碟，ALLOW_RAM=1：用 RAM 測"; return 0; }
+    fail "$USB_DIR 沒有掛載隨身碟（先 pl_test.sh setup；只想用 RAM 測就加 ALLOW_RAM=1）"
+    return 1
+}
 
 # ----------------------------------------------------------------------------- setup
 do_setup() {
     say "1. 掛載 USB 隨身碟到 $USB_DIR"
+    if [ ! -b "$USB_DEV" ]; then             # 沒有分割區的隨身碟只有 /dev/sda
+        for d in /dev/sda1 /dev/sda /dev/sdb1 /dev/sdb; do
+            [ -b "$d" ] && { warn "找不到 $USB_DEV，改用 $d"; USB_DEV=$d; break; }
+        done
+    fi
     if [ ! -b "$USB_DEV" ]; then
         fail "找不到 $USB_DEV（插好隨身碟後用 dmesg | tail 確認裝置名稱，例如 USB_DEV=/dev/sdb1）"
         return 1
@@ -111,6 +123,7 @@ do_drivers() {
 # ----------------------------------------------------------------------------- gen
 do_gen() {
     say "產生測試檔到 $USB_DIR"
+    need_usb || return 1
     [ -d $USB_DIR ] || mkdir -p $USB_DIR
     crc32bench -g $USB_DIR >/dev/null || { fail "crc32bench -g 失敗"; return 1; }
     for s in $SIZES; do
@@ -126,6 +139,7 @@ drop_cache() { sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; }
 
 do_bench() {
     N=${1:-5}
+    need_usb || return 1
     mkdir -p $LOG_DIR
     LOG=$LOG_DIR/bench_$(ts).log
     say "量測：$SIZES × 冷讀取 / 暖快取 × $N 次 → $LOG"
@@ -185,7 +199,7 @@ do_report() {
     /\[CRC32-PS\]/        { last_k = k }
     /PL vs PS: MISMATCH/  { mism[last_k]++ }
     END {
-        print "| 檔案 | 讀取 | 次數 | PS CalcTime | PL CalcTime | Calc 加速 | PS TotalTime | PL TotalTime | Total 加速 | PS CPU | PL CPU | PL HwTime | CRC32 | 正確 |"
+        print "| 檔案 | 讀取 | 次數 | PS CalcTime | PL HwTime | 運算加速 | PL 送資料 | PS TotalTime | PL TotalTime | Total 加速 | PS CPU | PL CPU | CRC32 | 正確 |"
         print "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
         for (i = 1; i <= nk; i++) {
             k = keys[i]; split(k, p, SUBSEP)
@@ -194,15 +208,18 @@ do_report() {
             pc = calc[k, "PS"] / m;  lc = calc[k, "PL"] / n
             pt = total[k, "PS"] / m; lt = total[k, "PL"] / n
             okv = (bad[k] == 0 && mism[k] == 0) ? "✅" : "❌"
-            printf "| %s | %s | %d | %.3f ms | %.3f ms | %.2fx | %.3f ms | %.3f ms | %.2fx | %.0f%% | %.0f%% | %.3f ms | %s | %s |\n", \
-                human(p[1]), p[2], cnt[k, "PL"], pc, lc, (lc > 0 ? pc / lc : 0), pt, lt, (lt > 0 ? pt / lt : 0), \
-                cpu[k, "PS"] / m, cpu[k, "PL"] / n, hw[k] / n, crcv[k], okv
+            hh = hw[k] / n
+            printf "| %s | %s | %d | %.3f ms | %.3f ms | %.2fx | %.3f ms | %.3f ms | %.3f ms | %.2fx | %.0f%% | %.0f%% | %s | %s |\n", \
+                human(p[1]), p[2], cnt[k, "PL"], pc, hh, (hh > 0 ? pc / hh : 0), lc, pt, lt, (lt > 0 ? pt / lt : 0), \
+                cpu[k, "PS"] / m, cpu[k, "PL"] / n, crcv[k], okv
         }
         print ""
-        print "- CalcTime：只算 CRC 的時間（PL = CLEAR + write + 等中斷 + 讀結果；PS = 查表迴圈）"
+        print "- PS CalcTime：CPU 查表迴圈的時間（不含讀檔）"
+        print "- PL HwTime：IP 真正在算的時間 = CYCLE_CNT ÷ 50 MHz；運算加速 = PS CalcTime ÷ PL HwTime"
+        print "- PL 送資料：程式花在 write()/ioctl() 的時間。write() 把資料放進 DMA 緩衝區就返回，"
+        print "  DMA 和下一段 read() 同時進行，所以它可能比 HwTime 還短，不能當成運算時間"
         print "- TotalTime：含開檔、讀檔（冷讀取 = 先清除 page cache，資料從 USB 讀；暖快取 = 資料已在記憶體）"
         print "- CPU：這次計算的 CPU 時間 / 經過時間（PL 等中斷時睡眠，不計入）"
-        print "- PL HwTime：IP 的 CYCLE_CNT ÷ 50 MHz"
         print "- 正確：CRC 等於期待值，且 PL 與 PS 結果一致"
     }' "$LOG" | tee "$OUT"
     ok "報告：$OUT"
@@ -227,6 +244,7 @@ case "$1" in
     bench)   do_bench "$2" ;;
     report)  do_report "$2" ;;
     fsm)     do_fsm "$2" ;;
-    all)     do_setup; do_drivers; do_gen; do_bench "$2" ;;
+    all)     do_setup || [ "${ALLOW_RAM:-0}" = "1" ] || { fail "USB 沒掛上，停止"; exit 1; }
+             do_drivers; do_gen || exit 1; do_bench "$2" ;;
     *) sed -n '3,15p' "$0"; exit 1 ;;
 esac

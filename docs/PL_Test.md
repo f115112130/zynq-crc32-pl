@@ -140,7 +140,8 @@ flowchart TD
 | 欄位 | 怎麼量 |
 |---|---|
 | **CalcTime（PS）** | 每讀一塊資料，用 `CLOCK_MONOTONIC` 量查表迴圈的時間，全部加總 |
-| **CalcTime（PL）** | `ioctl(CLEAR)` + 每次 `write()`（複製到 DMA buffer、DMA、等中斷）+ `ioctl(GET)` 的時間加總 |
+| **PL 送資料** | `ioctl(CLEAR)` + 每次 `write()` + `ioctl(GET)` 的時間加總。`write()` 把資料複製進 DMA 緩衝區、啟動 DMA 就返回，DMA 和下一段 `read()` 同時進行，所以這個數字可能比 HwTime 還短，**不能當運算時間** |
+| **PL HwTime** | IP 的 `CYCLE_CNT ÷ 50 MHz`，硬體真正在算的時間 |
 | **TotalTime** | 從開檔到關檔的總時間，包含讀檔 |
 | **CPU %** | （計算結束時的 `CLOCK_PROCESS_CPUTIME_ID` − 開始時）÷ TotalTime × 100%。PL 等中斷時程式睡眠，這段不算 CPU 時間 |
 | **PL HwTime** | IP 的 `CYCLE_CNT` 暫存器 ÷ 50 MHz，只算 IP 實際收資料的時間 |
@@ -152,13 +153,13 @@ flowchart TD
 1. 逐行讀 log，只取 `[CRC32-PL]`、`[CRC32-PS]`、`[CRC32] PL vs PS` 三種行。
 2. 用 `Size` + 冷/暖 當作分組，例如「1 MB・冷讀取」。
 3. 每組分別累加 PS、PL 的 CalcTime、TotalTime、CPU、HwTime，最後除以次數取平均。
-4. 加速倍數：`Calc 加速 = PS CalcTime ÷ PL CalcTime`、`Total 加速 = PS TotalTime ÷ PL TotalTime`。
+4. 加速倍數：`運算加速 = PS CalcTime ÷ PL HwTime`、`Total 加速 = PS TotalTime ÷ PL TotalTime`。
 5. 正確性：每一筆 CRC 都要等於期待值（1KB = `0x4AC297AA`、1MB = `0xE6568D53`、50MB = `0xDD92ABBE`），而且不能出現 `MISMATCH`；任何一筆不對，該組標 ❌。
 6. 輸出 Markdown 表格到螢幕與 `/mnt/usb/pl_logs/bench_<時間>_report.md`。
 
 報告表格欄位：
 
-| 檔案 | 讀取 | 次數 | PS CalcTime | PL CalcTime | Calc 加速 | PS TotalTime | PL TotalTime | Total 加速 | PS CPU | PL CPU | PL HwTime | CRC32 | 正確 |
+| 檔案 | 讀取 | 次數 | PS CalcTime | PL HwTime | 運算加速 | PL 送資料 | PS TotalTime | PL TotalTime | Total 加速 | PS CPU | PL CPU | CRC32 | 正確 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 1 KB | 冷讀取 | 5 | | | | | | | | | | 0x4AC297AA | |
 | 1 KB | 暖快取 | 5 | | | | | | | | | | 0x4AC297AA | |
@@ -170,7 +171,8 @@ flowchart TD
 ### 結果解讀重點
 
 - **PL HwTime 應等於理論值**：1MB = 5.243 ms、50MB = 262.144 ms（檔案大小 ÷ 4 bytes ÷ 50 MHz）。
-- **冷讀取的 TotalTime 會被 USB 讀取速度拉長**，PS 與 PL 都一樣；比較「純計算」要看 CalcTime。
+- **冷讀取的 TotalTime 會被 USB 讀取速度拉長**，PS 與 PL 都一樣；比較「純計算」要看 PS CalcTime 和 PL HwTime。
+- **一定要先掛上隨身碟**：`/mnt/usb` 沒掛載時只是 RAM 裡的資料夾，量到的是記憶體速度，冷讀取和暖快取會一樣。`gen` / `bench` 會檢查，沒掛上就停止（只想用 RAM 測可加 `ALLOW_RAM=1`）。
 - **小檔案（1KB）PL 較慢**：系統呼叫、啟動 DMA、等中斷的固定成本大於計算時間。
 - **大檔案 PL 較快，且 CPU 佔用低**：CPU 只花在把資料複製到 DMA buffer。
 - 已知的 `crc32bench` 結果（資料預先讀入記憶體，不含讀檔）：50MB PS 790 ms、PL 266 ms（2.98x），CPU 100% → 28%。
