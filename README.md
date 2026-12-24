@@ -97,42 +97,98 @@ AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENG
 | 軟硬體分工 | 運算量大、規則固定的 ② 放 PL；需要檔案系統、流程判斷的 ①③④⑦ 放 PS（user space）；硬體存取 ⑤⑥ 與 DMA 控制放 PS（kernel driver） |
 | 模組 | 見 2.2 的樹狀圖，每個模組的 input / output 見 2.4 |
 
-### 2.2 Breakdown 樹狀圖
+### 2.2 Breakdown（分層細分）
+由外往內分成 4 層，每層一張圖，下一層只展開上一層的一個方塊。
 
+#### Level 0：系統與外部
+```mermaid
+flowchart LR
+  PCA[電腦 A] -- Samba 修改檔案 --> BOARD
+  PCB[電腦 B] -- Samba 修改檔案 --> BOARD
+  USB[(USB 隨身碟<br/>受監控的檔案)] --- BOARD
+  USER((使用者)) -- 按鈕 1 / 2 / 3 --> BOARD
+  BOARD[ego-xz7<br/>CRC32 檔案完整性驗證系統] -- LED 恆亮 / 閃爍 / 熄滅 --> USER
+  BOARD -- UART log --> PC[PuTTY]
+```
+
+#### Level 1：PS / PL 分工
+```mermaid
+flowchart LR
+  subgraph PS[PS：ARM Cortex-A9 + Linux]
+    APP[user space<br/>crc32-guard-fsm-pl]
+    DRV[kernel<br/>crc32pl.ko、crc32-gpio-ctrl.ko]
+    DDR[(DDR)]
+  end
+  subgraph PL[PL：FPGA]
+    ACC[CRC32 加速器<br/>axi_dma_0 + crc32_axis_0]
+    IO[按鈕 / LED<br/>axi_gpio_0 / axi_gpio_1]
+  end
+  APP <--> DRV
+  DRV -- AXI4-Lite 暫存器 --> ACC
+  DRV -- AXI4-Lite 暫存器 --> IO
+  ACC -- HP0 讀資料 --> DDR
+  ACC -- 中斷 --> DRV
+  IO -- 中斷 --> DRV
+```
+
+#### Level 2-a：PL 硬體
+```mermaid
+flowchart LR
+  GP0[M_AXI_GP0] --> PERIPH[ps7_0_axi_periph]
+  PERIPH --> DMA[axi_dma_0<br/>MM2S]
+  PERIPH --> CRC[crc32_axis_0]
+  PERIPH --> G0[axi_gpio_0 按鈕]
+  PERIPH --> G1[axi_gpio_1 LED]
+  DMA -- M_AXI_MM2S --> SMC[axi_smc] --> HP0[S_AXI_HP0 → DDR]
+  DMA -- M_AXIS_MM2S --> CRC
+  G0 -- In0 --> CC[xlconcat_0]
+  CRC -- In1 --> CC
+  CC -- IRQ_F2P 1:0 --> GIC[GIC]
+```
+
+#### Level 2-b：CRC32 IP 內部（crc32_axis_top）
+```mermaid
+flowchart LR
+  AXIS[s_axis<br/>tdata 32 / tkeep 4 / tlast] --> CORE[crc32_core<br/>組合邏輯 4 bytes]
+  STATE[(crc_state<br/>32-bit 暫存器)] --> CORE
+  CORE -- 每拍更新 --> STATE
+  AXIS --> CNT[計數器<br/>BYTE / BEAT / CYCLE]
+  AXIS -- tlast --> DONE[DONE 旗標]
+  DONE --> IRQ[irq = IRQ_EN & DONE]
+  REGS[AXI4-Lite 暫存器<br/>CTRL / STATUS / RESULT / ID] -- CLEAR --> STATE
+  REGS -- CLEAR / W1C --> DONE
+  STATE -- 取反 --> REGS
+  CNT --> REGS
+```
+
+#### Level 2-c：crc32pl.ko（kernel driver）
 ```mermaid
 flowchart TD
-  SYS[CRC32 檔案完整性驗證系統]
-  SYS --> PL[PL 硬體<br/>Vivado Block Design]
-  SYS --> K[PS kernel space<br/>Linux driver]
-  SYS --> U[PS user space<br/>應用程式]
+  W["write(fd, buf, len)"] --> SPLIT[切成 1 MB 一段]
+  SPLIT --> COPY[copy_from_user → buffer cur]
+  COPY --> WAIT[等上一段的中斷]
+  WAIT --> START[寫 DMA SA / LENGTH → 開始傳輸]
+  START --> SWAP[cur 換到另一塊 buffer]
+  SWAP --> MORE{還有資料?}
+  MORE -- 是 --> COPY
+  MORE -- 否 --> RET[回傳]
+  ISR[ISR：讀 STATUS → W1C → complete] -.喚醒.-> WAIT
+  GET["ioctl(GET)"] --> WAIT2[等最後一段] --> READ[讀 CRC_RESULT / 計數器]
+```
 
-  PL --> DMA[axi_dma_0<br/>Xilinx AXI DMA MM2S]
-  PL --> CRC[crc32_axis_0<br/>自製 CRC32 IP]
-  PL --> SMC[axi_smc<br/>DMA → S_AXI_HP0]
-  PL --> GPIO[axi_gpio_0 / axi_gpio_1<br/>按鈕 / LED（PS 組員）]
-  PL --> CC[xlconcat_0<br/>中斷合併]
-  CRC --> CRC1[AXI4-Lite 暫存器]
-  CRC --> CRC2[AXI4-Stream 接收]
-  CRC --> CRC3[crc32_core<br/>4 bytes / clock]
-  CRC --> CRC4[計數器]
-  CRC --> CRC5[DONE / 中斷邏輯]
-
-  K --> KD[crc32pl.ko]
-  K --> KG[crc32-gpio-ctrl.ko（PS 組員）]
-  KD --> KD1[DMA buffer 配置<br/>2 × 1 MB]
-  KD --> KD2[切段 + ping-pong]
-  KD --> KD3[DMA 啟動 / 錯誤處理]
-  KD --> KD4[中斷處理]
-  KD --> KD5["/dev/crc32pl 介面"]
-
-  U --> UF[crc32-guard-fsm-pl<br/>狀態機]
-  U --> UB[crc32bench<br/>量測]
-  U --> UL[pl_crc32.h<br/>函式庫]
-  UF --> UF1[自我測試]
-  UF --> UF2[按鈕事件處理]
-  UF --> UF3[PL / PS CRC 計算]
-  UF --> UF4[基準值存取]
-  UF --> UF5[LED 控制]
+#### Level 2-d：crc32-guard-fsm-pl（user space）
+```mermaid
+flowchart TD
+  BOOT[開機] --> SELF[自我測試 123456789]
+  SELF --> LOAD[讀回基準值 → INIT 或 SAFE]
+  LOAD --> EV[等待按鈕事件<br/>read /dev/crc32_gpio]
+  EV --> B1{按鈕?}
+  B1 -- 1 --> CALC[計算 CRC<br/>PL：write + ioctl]
+  CALC --> CMP[與基準比對 → 狀態轉換]
+  B1 -- 2 / 3 --> ACT[ALARM 時解除警報 / 更新基準]
+  CMP --> LED[寫 LED 模式]
+  ACT --> LED
+  LED --> EV
 ```
 
 ### 2.3 軟硬體分工（PS / PL partition）
