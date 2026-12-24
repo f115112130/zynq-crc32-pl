@@ -676,12 +676,14 @@ crc32-pl/
 │   ├── driver/crc32_pl.c, crc32_pl_ioctl.h
 │   ├── app/crc32-guard-fsm-pl.c # PL 版狀態機（由 PS 版修改）
 │   ├── app/crc32bench.c, pl_crc32.h
+│   ├── app/pl_test.sh           # 板端測試腳本（setup / drivers / gen / bench / report / fsm）
 │   ├── ps_shared/crc32-gpio-ctrl.c  # PS 組員的按鈕 / LED driver（未修改，PS / PL 共用）
 │   └── petalinux/system-user.dtsi, crc32-nodes.dtsi, crc32-gpio-nodes.dtsi
 ├── scripts/add_to_petalinux.sh  # driver + app + device tree 加進 PetaLinux 並 build
 └── docs/
     ├── sim_results.md            # RTL 模擬結果
     ├── img/block_design.png      # Vivado Block Design 截圖
+    ├── PL_Test.md / PL_Test.docx # 測試流程與分析邏輯
     └── CRC32_PL_工作紀錄.pdf      # 工作紀錄
 ```
 
@@ -750,7 +752,19 @@ crc32-guard-fsm-pl /dev/crc32_gpio /mnt/usb/test.txt both
 ```
 `-f` 填 Vivado 裡 FCLK_CLK0 的實際頻率（MHz）；`Final_SAMBA_CRC32_PL` 是 **50 MHz**。若 `dmesg` 顯示 `cannot allocate ... DMA buffers`，載入時改小：`insmod crc32pl.ko chunk_kb=256`，或在 bootargs 加 `cma=64M`。
 
-### 7.6 PL 版狀態機 `crc32-guard-fsm-pl`
+### 7.6 板端測試腳本 `pl_test.sh`（對應 PS_Test 流程）
+完整流程與分析邏輯：[`docs/PL_Test.md`](docs/PL_Test.md)（Word 版：`docs/PL_Test.docx`）。
+
+```sh
+pl_test.sh setup      # 掛載 USB 到 /mnt/usb、設定並啟動 Samba
+pl_test.sh drivers    # 載入 driver、硬體自我測試
+pl_test.sh gen        # 在 /mnt/usb 產生 test_1KB.txt / test_1MB.txt / test_50MB.txt
+pl_test.sh bench 5    # 冷讀取 / 暖快取 × 5 次，PS 與 PL 都量，自動產生比較表
+pl_test.sh fsm        # 清除基準值，執行狀態機（按鈕測試）並存 log
+```
+log 與報告在 `/mnt/usb/pl_logs/`，電腦可經 Samba 直接開啟。`crc32-guard-fsm-pl --once <檔案> both` 可不按按鈕直接量一次，每筆輸出都含 CPU 佔用率。
+
+### 7.7 PL 版狀態機 `crc32-guard-fsm-pl`
 PS 組員的 `crc32-gpio-ctrl.ko`（按鈕、LED）**不用改**；`crc32-guard-fsm.c` 改成 [`sw/linux/app/crc32-guard-fsm-pl.c`](sw/linux/app/crc32-guard-fsm-pl.c)：
 
 | 項目 | PS 版 | PL 版 |

@@ -47,6 +47,15 @@ cp "$REPO/sw/linux/app/crc32bench.c"        "$APP/files/"
 cp "$REPO/sw/linux/app/pl_crc32.h"          "$APP/files/"
 cp "$REPO/sw/linux/driver/crc32_pl_ioctl.h" "$APP/files/"
 cp "$REPO/sw/linux/app/crc32-guard-fsm-pl.c"  "$FSM/files/"
+cp "$REPO/sw/linux/app/pl_test.sh"            "$FSM/files/"
+if ! grep -q pl_test.sh "$FSM/crc32-guard-fsm-pl.bb"; then
+    cat >> "$FSM/crc32-guard-fsm-pl.bb" <<'BB'
+SRC_URI += "file://pl_test.sh"
+do_install_append() {
+    install -m 0755 ${WORKDIR}/pl_test.sh ${D}${bindir}/pl_test.sh
+}
+BB
+fi
 cp "$REPO/sw/linux/driver/crc32_pl_ioctl.h" "$FSM/files/"
 grep -q crc32_pl_ioctl.h "$FSM/crc32-guard-fsm-pl.bb" || echo 'SRC_URI += "file://crc32_pl_ioctl.h"' >> "$FSM/crc32-guard-fsm-pl.bb"
 grep -q crc32_pl_ioctl.h "$MOD/crc32pl.bb"    || echo 'SRC_URI += "file://crc32_pl_ioctl.h"' >> "$MOD/crc32pl.bb"
@@ -62,6 +71,22 @@ if ! grep -q "ego,crc32-axis" "$DTSI"; then
     cat "$REPO/sw/linux/petalinux/crc32-nodes.dtsi" >> "$DTSI"
 fi
 
+# 選用：WITH_SAMBA=1 ./scripts/add_to_petalinux.sh ... 會把 samba、dosfstools 加進 rootfs
+if [ "${WITH_SAMBA:-0}" = "1" ]; then
+    echo "== 加入 samba / dosfstools 到 rootfs =="
+    UR=project-spec/meta-user/conf/user-rootfsconfig
+    for pkg in samba dosfstools; do
+        grep -q "^CONFIG_$pkg\$" "$UR" || echo "CONFIG_$pkg" >> "$UR"
+    done
+    petalinux-config -c rootfs --oldconfig >/dev/null
+    for pkg in samba dosfstools; do
+        sed -i "s/^# CONFIG_$pkg is not set/CONFIG_$pkg=y/" project-spec/configs/rootfs_config
+        grep -q "^CONFIG_$pkg=y" project-spec/configs/rootfs_config || echo "CONFIG_$pkg=y" >> project-spec/configs/rootfs_config
+    done
+    petalinux-config -c rootfs --oldconfig >/dev/null
+    grep -E "^CONFIG_(samba|dosfstools)=y" project-spec/configs/rootfs_config
+fi
+
 echo "== petalinux-build =="
 petalinux-build
 petalinux-package --boot --fsbl images/linux/zynq_fsbl.elf --fpga images/linux/system.bit --u-boot --force
@@ -70,5 +95,5 @@ echo "== 自動產生的節點 =="
 grep -B1 -A9 -E "crc32_axis_0|axi_dma_0:" components/plnx_workspace/device-tree/device-tree/pl.dtsi || \
     echo "!! pl.dtsi 找不到 crc32_axis_0，請改用 system-user.dtsi 裡註解掉的完整節點"
 echo "== rootfs 內容檢查 =="
-tar tzf images/linux/rootfs.tar.gz | grep -E "crc32pl.ko|bin/crc32bench|bin/crc32-guard-fsm-pl" || echo "!! rootfs 裡找不到 crc32pl.ko 或 crc32bench"
+tar tzf images/linux/rootfs.tar.gz | grep -E "crc32pl.ko|bin/crc32bench|bin/crc32-guard-fsm-pl|bin/pl_test.sh|bin/smbd|sbin/smbd" || echo "!! rootfs 裡找不到 crc32pl.ko 或 crc32bench"
 echo "完成：把 images/linux/BOOT.BIN、image.ub 複製到 SD 卡"

@@ -9,6 +9,7 @@
  *   app <--ioctl(CRC32PL_IOC_GET)-- CRC_RESULT 暫存器
  *
  * 用法：crc32-guard-fsm-pl [gpio_dev] [file] [pl|sw|both]
+ *       crc32-guard-fsm-pl --once <file> [pl|sw|both]   不用按鈕，算一次就結束（量測用）
  *   pl   (預設) 用 PL 硬體算；/dev/crc32pl 打不開時自動退回 sw
  *   sw   用 PS 軟體查表法（和 PS 版完全相同，方便對照）
  *   both 兩種都算：用 PL 的結果跑狀態機，並印出兩者時間與是否一致（PPA 展示用）
@@ -155,13 +156,23 @@ struct crc_report {
     double   total_ms;     /* 含開檔、讀檔 */
     double   hw_ms;        /* PL：IP 實際收資料的時間（hw_cycles / FCLK） */
     uint32_t transfers;    /* PL：DMA 傳輸次數 */
+    double   cpu_pct;      /* 這次計算（含讀檔）的 CPU 佔用率 = CPU 時間 / 經過時間 */
 };
+
+/* 行程已用掉的 CPU 時間（user + kernel，睡眠等待不算），單位 ms */
+static double cpu_ms_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
 
 /* PS 軟體版：與原本 compute_file_crc32_timed() 相同 */
 static int compute_file_crc32_sw(const char *path, struct crc_report *rep)
 {
     struct timespec t0, t1, t2;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    double c0 = cpu_ms_now();
 
     if (!table_initialized)
         init_crc32_table();
@@ -210,6 +221,8 @@ static int compute_file_crc32_sw(const char *path, struct crc_report *rep)
     clock_gettime(CLOCK_MONOTONIC, &t2);
     rep->crc = crc ^ 0xFFFFFFFFU;
     rep->total_ms = elapsed_ms(&t0, &t2);
+    rep->cpu_pct  = rep->total_ms > 0 ? 100.0 * (cpu_ms_now() - c0) / rep->total_ms : 0.0;
+    if (rep->cpu_pct > 100.0) rep->cpu_pct = 100.0;   /* 時鐘解析度造成的誤差 */
     return 0;
 }
 
@@ -221,6 +234,7 @@ static int compute_file_crc32_pl(const char *path, struct crc_report *rep)
     int ret = -1;
 
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    double c0 = cpu_ms_now();
     memset(rep, 0, sizeof(*rep));
 
     int fd = open(path, O_RDONLY);
@@ -296,6 +310,8 @@ out:
     close(fd);
     clock_gettime(CLOCK_MONOTONIC, &t2);
     rep->total_ms = elapsed_ms(&t0, &t2);
+    rep->cpu_pct  = rep->total_ms > 0 ? 100.0 * (cpu_ms_now() - c0) / rep->total_ms : 0.0;
+    if (rep->cpu_pct > 100.0) rep->cpu_pct = 100.0;   /* 時鐘解析度造成的誤差 */
     return ret;
 }
 
@@ -313,16 +329,16 @@ static int compute_file_crc32(const char *path, enum crc_engine *engine, uint32_
             *engine = ENGINE_SW;
         } else {
             printf("[CRC32-PL] File=%s Size=%llu bytes CalcTime=%.3f ms HwTime=%.3f ms "
-                   "DMA=%u TotalTime=%.3f ms CRC=0x%08X\n",
+                   "DMA=%u TotalTime=%.3f ms CPU=%.0f%% CRC=0x%08X\n",
                    path, (unsigned long long)pl.bytes, pl.calc_ms, pl.hw_ms, pl.transfers,
-                   pl.total_ms, pl.crc);
+                   pl.total_ms, pl.cpu_pct, pl.crc);
         }
     }
     if (*engine == ENGINE_SW || *engine == ENGINE_BOTH) {
         if (compute_file_crc32_sw(path, &sw) != 0)
             return -1;
-        printf("[CRC32-PS] File=%s Size=%llu bytes CalcTime=%.3f ms TotalTime=%.3f ms CRC=0x%08X\n",
-               path, (unsigned long long)sw.bytes, sw.calc_ms, sw.total_ms, sw.crc);
+        printf("[CRC32-PS] File=%s Size=%llu bytes CalcTime=%.3f ms TotalTime=%.3f ms CPU=%.0f%% CRC=0x%08X\n",
+               path, (unsigned long long)sw.bytes, sw.calc_ms, sw.total_ms, sw.cpu_pct, sw.crc);
     }
     if (*engine == ENGINE_BOTH) {
         printf("[CRC32] PL vs PS: %s, speed-up (CalcTime) = %.2fx\n",
@@ -336,6 +352,21 @@ static int compute_file_crc32(const char *path, enum crc_engine *engine, uint32_
 /* ---------------- 主迴圈：等待按鈕中斷事件並執行 FSM（與 PS 版相同） ---------------- */
 int main(int argc, char *argv[])
 {
+    /* 量測模式：不用按鈕，算一次就結束（給 pl_test.sh 用）
+     *   crc32-guard-fsm-pl --once <file> [pl|sw|both]   預設 both */
+    if (argc > 1 && !strcmp(argv[1], "--once")) {
+        const char *f = (argc > 2) ? argv[2] : DEFAULT_FILE_PATH;
+        enum crc_engine e = ENGINE_BOTH;
+        uint32_t crc = 0;
+        if (argc > 3)
+            e = !strcmp(argv[3], "pl") ? ENGINE_PL : !strcmp(argv[3], "sw") ? ENGINE_SW : ENGINE_BOTH;
+        init_crc32_table();
+        if (compute_file_crc32(f, &e, &crc) != 0)
+            return 1;
+        fflush(stdout);
+        return 0;
+    }
+
     const char *dev_path  = (argc > 1) ? argv[1] : DEFAULT_DEV_PATH;
     const char *file_path = (argc > 2) ? argv[2] : DEFAULT_FILE_PATH;
     enum crc_engine engine = ENGINE_PL;

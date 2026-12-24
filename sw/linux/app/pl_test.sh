@@ -1,0 +1,232 @@
+#!/bin/sh
+# =============================================================================
+# pl_test.sh -- PL 版 CRC32 系統的板端測試腳本（對應 PS 組員的 PS_Test 流程）
+#
+#   pl_test.sh setup          第一階段：掛載 USB 到 /mnt/usb、設定並啟動 Samba
+#   pl_test.sh drivers        載入 crc32-gpio-ctrl.ko / crc32pl.ko，硬體自我測試
+#   pl_test.sh gen            在 /mnt/usb 產生 test_1KB.txt / test_1MB.txt / test_50MB.txt
+#   pl_test.sh bench [N]      1KB / 1MB / 50MB × 冷讀取 / 暖快取 × N 次（預設 5），PS 與 PL 都量
+#   pl_test.sh report [log]   分析 log，輸出比較表（預設最新的 bench log）
+#   pl_test.sh fsm [file]     第二階段：清除基準值，前景執行狀態機（按鈕測試），log 存檔
+#   pl_test.sh all [N]        setup → drivers → gen → bench → report
+#
+# 可用環境變數：USB_DEV（預設 /dev/sda1）、USB_DIR（預設 /mnt/usb）、SAMBA_USER（sambauser）、SAMBA_PASS（1234）
+# log 與報告都存在 /mnt/usb/pl_logs/，可直接從電腦經 Samba 開啟。
+# =============================================================================
+
+USB_DEV=${USB_DEV:-/dev/sda1}
+USB_DIR=${USB_DIR:-/mnt/usb}
+LOG_DIR=$USB_DIR/pl_logs
+SAMBA_USER=${SAMBA_USER:-sambauser}
+SAMBA_PASS=${SAMBA_PASS:-1234}
+FSM=crc32-guard-fsm-pl
+KDIR=/lib/modules/$(uname -r)/extra
+BASELINE=/var/lib/crc32_guard/baseline.crc32
+SIZES="1KB 1MB 50MB"
+
+say()  { echo; echo "===== $* ====="; }
+ok()   { echo "  [OK]   $*"; }
+warn() { echo "  [WARN] $*"; }
+fail() { echo "  [FAIL] $*"; }
+ts()   { date +%Y%m%d_%H%M%S; }
+
+# ----------------------------------------------------------------------------- setup
+do_setup() {
+    say "1. 掛載 USB 隨身碟到 $USB_DIR"
+    if [ ! -b "$USB_DEV" ]; then
+        fail "找不到 $USB_DEV（插好隨身碟後用 dmesg | tail 確認裝置名稱，例如 USB_DEV=/dev/sdb1）"
+        return 1
+    fi
+    mkdir -p $USB_DIR
+    # 開機自動掛載的位置先卸載
+    for m in $(grep "^$USB_DEV " /proc/mounts | awk '{print $2}'); do
+        umount "$m" && ok "已卸載自動掛載點 $m"
+    done
+
+    if command -v smbpasswd >/dev/null 2>&1; then
+        id "$SAMBA_USER" >/dev/null 2>&1 || \
+            adduser -S -H -s /bin/false "$SAMBA_USER" 2>/dev/null || \
+            useradd -M -s /bin/false "$SAMBA_USER" 2>/dev/null
+        UID_S=$(id -u "$SAMBA_USER" 2>/dev/null || echo 0)
+    else
+        UID_S=0
+    fi
+    mount -t vfat -o uid=$UID_S,gid=65534,umask=0000 "$USB_DEV" $USB_DIR || { fail "mount 失敗"; return 1; }
+    df -h $USB_DIR | tail -1
+    ls -ld $USB_DIR
+    ok "USB 已掛載到 $USB_DIR"
+
+    say "2. Samba"
+    if ! command -v smbd >/dev/null 2>&1 && [ ! -x /etc/init.d/samba ]; then
+        warn "這個映像檔沒有 Samba（petalinux-config -c rootfs 勾選 samba 後重新 build），跳過"
+        return 0
+    fi
+    printf '%s\n%s\n' "$SAMBA_PASS" "$SAMBA_PASS" | smbpasswd -s -a "$SAMBA_USER" >/dev/null && \
+        smbpasswd -e "$SAMBA_USER" >/dev/null && ok "Samba 帳號 $SAMBA_USER（密碼 $SAMBA_PASS）"
+    [ -f /etc/samba/smb.conf ] && [ ! -f /etc/samba/smb.conf.orig ] && cp /etc/samba/smb.conf /etc/samba/smb.conf.orig
+    mkdir -p /etc/samba
+    cat > /etc/samba/smb.conf <<EOF
+[global]
+workgroup = WORKGROUP
+server role = standalone server
+map to guest = Bad User
+security = user
+
+[usb_share]
+path = $USB_DIR
+browseable = yes
+writable = yes
+valid users = $SAMBA_USER
+create mask = 0666
+directory mask = 0777
+EOF
+    testparm -s >/dev/null 2>&1 && ok "smb.conf 語法正確" || warn "testparm 有警告，請執行 testparm -s 查看"
+    /etc/init.d/samba stop  >/dev/null 2>&1
+    /etc/init.d/samba start >/dev/null 2>&1
+    sleep 1
+    if ps | grep -v grep | grep -q smbd; then ok "smbd 已啟動"; else fail "smbd 沒有啟動"; fi
+    IP=$(ifconfig eth0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
+    if [ -n "$IP" ]; then
+        ok "電腦連線：\\\\$IP\\usb_share（帳號 $SAMBA_USER / $SAMBA_PASS）"
+    else
+        warn "eth0 沒有 IP：插網路線後執行 udhcpc -i eth0"
+    fi
+}
+
+# ----------------------------------------------------------------------------- drivers
+do_drivers() {
+    say "載入 driver"
+    lsmod | grep -q "^crc32pl " || insmod $KDIR/crc32pl.ko
+    lsmod | grep -q "^crc32pl " && ok "crc32pl 已載入" || fail "crc32pl 載入失敗"
+    lsmod | grep -q "crc32_gpio_ctrl" || insmod $KDIR/crc32-gpio-ctrl.ko
+    [ -c /dev/crc32_gpio ] && ok "/dev/crc32_gpio 存在" || fail "/dev/crc32_gpio 不存在"
+    [ -c /dev/crc32pl ]    && ok "/dev/crc32pl 存在"    || fail "/dev/crc32pl 不存在"
+    dmesg | grep -E "crc32pl|crc32_gpio" | tail -3
+    grep -E "crc32" /proc/interrupts
+
+    say "硬體自我測試（\"123456789\" 應為 0xCBF43926）"
+    crc32bench -t && ok "PL / PS 都正確" || fail "自我測試失敗"
+}
+
+# ----------------------------------------------------------------------------- gen
+do_gen() {
+    say "產生測試檔到 $USB_DIR"
+    [ -d $USB_DIR ] || mkdir -p $USB_DIR
+    crc32bench -g $USB_DIR >/dev/null || { fail "crc32bench -g 失敗"; return 1; }
+    for s in $SIZES; do
+        mv -f $USB_DIR/test_$s.bin $USB_DIR/test_$s.txt
+    done
+    sync
+    ls -l $USB_DIR/test_*.txt
+    echo "  期待值：test_1KB.txt = 0x4AC297AA、test_1MB.txt = 0xE6568D53、test_50MB.txt = 0xDD92ABBE"
+}
+
+# ----------------------------------------------------------------------------- bench
+drop_cache() { sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; }
+
+do_bench() {
+    N=${1:-5}
+    mkdir -p $LOG_DIR
+    LOG=$LOG_DIR/bench_$(ts).log
+    say "量測：$SIZES × 冷讀取 / 暖快取 × $N 次 → $LOG"
+    for s in $SIZES; do
+        f=$USB_DIR/test_$s.txt
+        [ -f "$f" ] || { fail "找不到 $f，先執行 pl_test.sh gen"; return 1; }
+        i=1
+        while [ $i -le $N ]; do
+            drop_cache
+            $FSM --once "$f" both 2>&1 | sed "s/^/[cold] /" >> "$LOG"
+            $FSM --once "$f" both 2>&1 | sed "s/^/[warm] /" >> "$LOG"
+            echo "  $s 第 $i/$N 次完成"
+            i=$((i + 1))
+        done
+    done
+    sync
+    ok "原始 log：$LOG"
+    do_report "$LOG"
+}
+
+# ----------------------------------------------------------------------------- report
+do_report() {
+    LOG=${1:-$(ls -t $LOG_DIR/bench_*.log 2>/dev/null | head -1)}
+    [ -f "$LOG" ] || { fail "找不到 bench log"; return 1; }
+    OUT=${LOG%.log}_report.md
+    say "分析 $LOG"
+    awk '
+    function val(line, key,    i, n, f, kv) {          # 取出 key=value 的 value
+        n = split(line, f, " ")
+        for (i = 1; i <= n; i++) {
+            if (index(f[i], key "=") == 1) { split(f[i], kv, "="); return kv[2] }
+        }
+        return ""
+    }
+    function human(b) {
+        if (b >= 1048576) return sprintf("%d MB", b / 1048576)
+        if (b >= 1024)    return sprintf("%d KB", b / 1024)
+        return b " B"
+    }
+    /\[CRC32-PL\]|\[CRC32-PS\]/ {
+        mode = ($1 == "[cold]") ? "冷讀取" : "暖快取"
+        eng  = ($2 == "[CRC32-PL]") ? "PL" : "PS"
+        size = val($0, "Size") + 0
+        k = size SUBSEP mode
+        if (!(k in seen)) { seen[k] = 1; keys[++nk] = k }
+        calc[k, eng]  += val($0, "CalcTime")
+        total[k, eng] += val($0, "TotalTime")
+        cpu[k, eng]   += val($0, "CPU")
+        cnt[k, eng]++
+        if (eng == "PL") hw[k] += val($0, "HwTime")
+        crc = val($0, "CRC")
+        want = (size == 1024) ? "0x4AC297AA" : (size == 1048576) ? "0xE6568D53" : (size == 52428800) ? "0xDD92ABBE" : ""
+        if (want != "" && crc != want) bad[k]++
+        crcv[k] = crc
+    }
+    /PL vs PS: MATCH/    { match_n[last_k]++ }
+    /\[CRC32-PS\]/        { last_k = k }
+    /PL vs PS: MISMATCH/  { mism[last_k]++ }
+    END {
+        print "| 檔案 | 讀取 | 次數 | PS CalcTime | PL CalcTime | Calc 加速 | PS TotalTime | PL TotalTime | Total 加速 | PS CPU | PL CPU | PL HwTime | CRC32 | 正確 |"
+        print "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+        for (i = 1; i <= nk; i++) {
+            k = keys[i]; split(k, p, SUBSEP)
+            n = cnt[k, "PL"]; if (n == 0) n = 1
+            m = cnt[k, "PS"]; if (m == 0) m = 1
+            pc = calc[k, "PS"] / m;  lc = calc[k, "PL"] / n
+            pt = total[k, "PS"] / m; lt = total[k, "PL"] / n
+            okv = (bad[k] == 0 && mism[k] == 0) ? "✅" : "❌"
+            printf "| %s | %s | %d | %.3f ms | %.3f ms | %.2fx | %.3f ms | %.3f ms | %.2fx | %.0f%% | %.0f%% | %.3f ms | %s | %s |\n", \
+                human(p[1]), p[2], cnt[k, "PL"], pc, lc, (lc > 0 ? pc / lc : 0), pt, lt, (lt > 0 ? pt / lt : 0), \
+                cpu[k, "PS"] / m, cpu[k, "PL"] / n, hw[k] / n, crcv[k], okv
+        }
+        print ""
+        print "- CalcTime：只算 CRC 的時間（PL = CLEAR + write + 等中斷 + 讀結果；PS = 查表迴圈）"
+        print "- TotalTime：含開檔、讀檔（冷讀取 = 先清除 page cache，資料從 USB 讀；暖快取 = 資料已在記憶體）"
+        print "- CPU：這次計算的 CPU 時間 / 經過時間（PL 等中斷時睡眠，不計入）"
+        print "- PL HwTime：IP 的 CYCLE_CNT ÷ 50 MHz"
+        print "- 正確：CRC 等於期待值，且 PL 與 PS 結果一致"
+    }' "$LOG" | tee "$OUT"
+    ok "報告：$OUT"
+}
+
+# ----------------------------------------------------------------------------- fsm
+do_fsm() {
+    f=${1:-$USB_DIR/test.txt}
+    mkdir -p $LOG_DIR
+    LOG=$LOG_DIR/fsm_$(ts).log
+    say "狀態機測試：$f（log：$LOG）"
+    rm -f $BASELINE && ok "已清除基準值"
+    echo "  按鈕 1 = 驗證 / 建立基準、按鈕 2 = 解除警報（ALARM 時）、按鈕 3 = 信任修改（ALARM 時）、Ctrl+C 結束"
+    $FSM /dev/crc32_gpio "$f" both 2>&1 | tee "$LOG"
+}
+
+# ----------------------------------------------------------------------------- main
+case "$1" in
+    setup)   do_setup ;;
+    drivers) do_drivers ;;
+    gen)     do_gen ;;
+    bench)   do_bench "$2" ;;
+    report)  do_report "$2" ;;
+    fsm)     do_fsm "$2" ;;
+    all)     do_setup; do_drivers; do_gen; do_bench "$2" ;;
+    *) sed -n '3,15p' "$0"; exit 1 ;;
+esac
