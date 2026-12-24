@@ -719,6 +719,10 @@ stateDiagram-v2
 | 1MB | 同上 | 0xE6568D53，Match ✅ | ✅ 0xE6568D53 |
 | 50MB | 同上 | 0xDD92ABBE，Match ✅ | ✅ 0xDD92ABBE |
 | Shell | `cat /tmp/test_1MB.bin > /dev/crc32pl; cat /dev/crc32pl` | `crc32=0xE6568D53 bytes=1048576` | `TODO` |
+| USB host | 插隨身碟後 `dmesg` | `ci_hdrc ... EHCI Host Controller`、`sda: sda1` | ✅ `Found SMSC USB3320 ULPI transceiver`、`usb 1-1.2: new high-speed USB device`、`sda: sda1`（63.3 GB，vfat） |
+| Ethernet | `udhcpc -i eth0` | `macb ... link up` | ✅ `macb e000b000.ethernet eth0: link up (1000/Full)`、`Lease of 192.168.50.87 obtained` |
+| Samba | `pl_test.sh setup` | smbd 啟動、`\\IP\usb_share` | ✅ `smbd 已啟動`、USB 掛載到 `/mnt/usb` |
+| USB 檔案 CRC | `pl_test.sh bench 5` | 三個檔案 PL = PS = 期待值 | ✅ 45 次全部正確（見 5.1-2） |
 
 ### 4.4 PL 版狀態機實測（crc32-guard-fsm-pl，2026-12-24）
 `insmod crc32-gpio-ctrl.ko` 後執行 `crc32-guard-fsm-pl /dev/crc32_gpio /tmp/test.txt both &`，每次按鈕 1 都同時用 PL 與 PS 計算並比對：
@@ -774,6 +778,29 @@ stateDiagram-v2
 - **PL 純硬體**：`hw_cycles / FCLK`，只算 IP 收資料的時間。
 - **CPU %**：量測期間行程的 CPU 時間 / 經過時間。PL 版本等中斷時會睡眠，CPU 只花在複製資料；SW 版本 CPU 一直是 100%。
 - 預期：1KB 時 PL 反而較慢（系統呼叫、啟動 DMA、中斷的固定成本 > 計算時間），檔案越大 PL 優勢越明顯。這個「交叉點」可以作為報告分析重點。
+
+### 5.1-2 完整系統實測：USB 隨身碟 + Samba（`pl_test.sh bench 5`，2026-12-24）
+檔案放在 USB 隨身碟（`/dev/sda1`，FAT32，經 ③ USB host driver + ⑦ USB0），用 `crc32-guard-fsm-pl --once` 量，每種情況 5 次取平均。冷讀取時 PL、PS **各自先清 page cache**，兩邊都真的從 USB 讀；暖快取時資料已在記憶體，同一次跑 PL + PS 並比對。
+
+| 檔案 | 讀取 | PS CalcTime | PL HwTime | 運算加速 | PS TotalTime | PL TotalTime | Total 加速 | PS CPU | PL CPU | CRC32 | 正確 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 KB | 冷讀取 | 0.020 ms | 0.005 ms | 4.04x | 3.103 ms | 4.641 ms | 0.67x | 25% | 27% | 0x4AC297AA | ✅ |
+| 1 KB | 暖快取 | 0.019 ms | 0.005 ms | 3.84x | 0.133 ms | 0.565 ms | 0.23x | 100% | 95% | 0x4AC297AA | ✅ |
+| 1 MB | 冷讀取 | 16.508 ms | 5.243 ms | 3.15x | 62.710 ms | 53.704 ms | 1.17x | 39% | 19% | 0xE6568D53 | ✅ |
+| 1 MB | 暖快取 | 16.679 ms | 5.243 ms | 3.18x | 21.543 ms | 12.671 ms | 1.70x | 100% | 59% | 0xE6568D53 | ✅ |
+| 50 MB | 冷讀取 | 840.868 ms | 262.144 ms | 3.21x | 2846.218 ms | 2279.060 ms | 1.25x | 40% | 17% | 0xDD92ABBE | ✅ |
+| 50 MB | 暖快取 | 824.849 ms | 262.144 ms | 3.15x | 970.320 ms | 271.150 ms | **3.58x** | 100% | 88% | 0xDD92ABBE | ✅ |
+
+**分析：**
+- **正確性**：30 次冷讀取 + 15 次暖快取，CRC 全部等於期待值，暖快取時 PL 與 PS 每次都 MATCH。
+- **純運算加速約 3.2 倍**，和檔案大小、冷熱無關：PS 查表約 16.5 ms/MB（≈ 63 MB/s），PL 固定 4 B/clock × 50 MHz（200 MB/s），1KB 也是 3.8~4x，代表 IP 本身沒有額外開銷。
+- **冷讀取時瓶頸是 USB**：50 MB 冷讀取 PL 總時間 2279 ms，扣掉硬體 262 ms，約 2.0 s 在讀 USB → **約 25 MB/s**（USB 2.0 隨身碟的典型速度）。PL 能和 USB 讀取重疊運算（ping-pong），所以只比讀檔多一點；PS 讀完一段還要再花 CPU 算，所以多出約 570 ms → 1.25x。
+- **暖快取時看得出 PL 的完整效果**：50 MB 271 ms vs 970 ms，3.58x，接近 5.1 節的 197 MB/s。
+- **小檔案 PL 比較慢**：1KB 的總時間被開 `/dev/crc32pl`、CLEAR、DMA、中斷這些固定成本（約 0.4 ms）主導。實際系統可以小檔案用 PS、大檔案用 PL。
+- **CPU**：冷讀取時兩邊都在等 USB，CPU 都低；暖快取時 PL 的 CPU 仍有 59%~88%，因為 `read()` 與 `write()` 共要複製兩次資料（page cache → 使用者 buffer → DMA buffer）。5.4 節的 `mmap` 可省掉一次複製。
+- **PL 送資料欄位（報告中另列）不是運算時間**：`write()` 把資料放進 DMA buffer 就返回，DMA 和下一段 `read()` 同時進行，所以 50 MB 只有約 110 ms，比 HwTime 還短。早期版本把它當成 CalcTime，算出 7.3x，是高估的。
+
+**RAM 對照組**（第一次測時隨身碟沒被認到，檔案其實放在 RAM 的 `/mnt/usb`）：50 MB PS 830.9 ms vs PL 262.1 ms（3.17x），TotalTime 997 ms vs 272 ms（3.67x），和上表暖快取一致，可當作「沒有 USB 瓶頸」的上限。
 
 ### 5.2 Area
 加入 PL 前（`Final_SAMBA_CRC32_PL` 目前只有 PS + 2 個 AXI GPIO，2026-12-16 build）的基準：**621 LUT、822 FF、0 BRAM；Total On-Chip Power 1.663 W（Dynamic 1.526 W、Static 0.137 W）；WNS +13.483 ns**。加入 DMA + CRC32 IP 後再量一次，差值就是 PL 加速器的成本。
@@ -921,7 +948,11 @@ cd ~/crc32-pl
 - 專案路徑**不存在**時會自動建立新的 PetaLinux 專案（例：`~/crc32_pl_linux`），適合先單獨驗證 PL。
 - 給 **PS 組員的專案**時，會保留他原本的 driver、app、Samba 與 device tree，只追加 PL 的部分。
 
-腳本會：匯入 hdf → 建立 `crc32pl` 模組、`crc32bench`、`crc32-guard-fsm-pl`（已存在則略過）→ 專案裡沒有按鈕 / LED driver 時加入 PS 組員的 `crc32-gpio-ctrl`（`sw/linux/ps_shared/`）→ 在 `system-user.dtsi` **末尾追加**缺少的節點（`crc32,btns-gpio`、`crc32,status-led`、DMA、CRC32）→ build → 打包 BOOT.BIN。
+腳本會：匯入 hdf → 建立 `crc32pl` 模組、`crc32bench`、`crc32-guard-fsm-pl`（已存在則略過）→ 專案裡沒有按鈕 / LED driver 時加入 PS 組員的 `crc32-gpio-ctrl`（`sw/linux/ps_shared/`）→ 在 `system-user.dtsi` **末尾追加**缺少的節點（`crc32,btns-gpio`、`crc32,status-led`、DMA、CRC32、USB0 host）→ build → 打包 BOOT.BIN。加 `WITH_SAMBA=1` 會把 Samba 與 dosfstools 放進 rootfs：
+
+```bash
+WITH_SAMBA=1 ./scripts/add_to_petalinux.sh ~/crc32_pl_linux ~/hw_crc32
+```
 
 ### 7.5 上板
 ```sh
@@ -993,4 +1024,8 @@ app 不直接存取 IP 的實體位址，因為 AXI DMA 需要「實體位址連
 | 檔案長度不是 4 的倍數 | 最後一個 stream beat 只有 1~3 bytes 有效 | 依 TKEEP 逐 byte 決定是否處理；模擬測試 1/2/3/5/7 bytes 與每段 333 bytes |
 | 50 MB 無法一次放進 DMA buffer | 連續實體記憶體（CMA）有限、DMA 長度暫存器 23 bit | driver 每 1 MB 一段，IP 跨段累積 CRC，只在 CLEAR 時重設 |
 | kernel 的 xilinx_dma driver 會搶走 axi_dma_0 | PetaLinux 預設開啟 dmaengine driver | `system-user.dtsi` 把 axi_dma_0 的 compatible 改成 `ego,axi-dma-raw` |
-| `TODO` 上板問題 | | |
+| 插隨身碟沒有 `/dev/sda`，dmesg 沒有 `ci_hdrc` | 自動產生的 device tree 只有 `status = "okay"`，沒有 `dr_mode` 與 USB PHY，控制器停在 OTG / device 端 | `sw/linux/petalinux/usb-host.dtsi`：加 `usb_phy0`（`ulpi-phy`、view-port 0x170、drv-vbus）與 `&usb0 { dr_mode = "host"; usb-phy = <&usb_phy0>; }`；重新 build 後出現 `Found SMSC USB3320 ULPI transceiver` |
+| 量測結果冷讀取 = 暖快取 | 隨身碟沒掛上，`/mnt/usb` 只是 RAM 裡的資料夾 | `pl_test.sh` 加 `need_usb`：沒掛載就停止（`ALLOW_RAM=1` 才允許） |
+| 冷讀取 PL 比 PS 慢很多（0.43x） | `--once both` 先跑 PL，PL 把檔案從 USB 讀進 page cache，PS 接著讀的是記憶體 | 冷讀取改成 PL、PS 分開跑，每次前都 `drop_caches` |
+| 50 MB「CalcTime 加速 7.3x」 | PL 的 `write()` 放進 DMA buffer 就返回，運算和下一段 `read()` 重疊，CalcTime 比硬體時間還短 | 改用 PS CalcTime ÷ PL HwTime（約 3.2x），`write()` 時間另列為「PL 送資料」 |
+| rootfs 裡沒有 Samba | PetaLinux 2018.3 rootfs 選單沒有 samba，`user-rootfsconfig` 也不會被讀 | `petalinuxbsp.conf` 加 `IMAGE_INSTALL_append = " samba dosfstools"`（`WITH_SAMBA=1`） |
