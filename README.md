@@ -255,6 +255,73 @@ flowchart TD
 | level 中斷 + W1C | 與 HW4 相同的做法，中斷不會遺失，ISR 寫 1 清除 |
 | 開機自我測試 + 自動改用 PS | PL 沒載入或結果錯誤時，系統仍能運作 |
 
+### 2.7 一次驗證週期的細分（按下按鈕 1 → LED 改變）
+
+```mermaid
+sequenceDiagram
+  participant U as 使用者
+  participant G as axi_gpio_0 / crc32-gpio-ctrl
+  participant A as crc32-guard-fsm-pl
+  participant K as crc32pl.ko
+  participant D as axi_dma_0
+  participant C as crc32_axis_0
+  U->>G: 按下按鈕 1
+  G->>A: 中斷 GIC 61 → read() 回傳 "btn=1 count=N"
+  A->>A: open + flock 檔案
+  A->>K: ioctl(CLEAR)
+  K->>C: CTRL = IRQ_EN | CLEAR
+  loop 每 1 MB
+    A->>K: write(1 MB)
+    K->>K: copy_from_user → DMA buffer
+    K->>D: SA、LENGTH（開始傳輸）
+    D->>C: AXI4-Stream，每 clock 4 bytes，最後一拍 TLAST
+    C->>K: 中斷 GIC 62（DONE）
+  end
+  A->>K: ioctl(GET)
+  K->>C: 讀 CRC_RESULT
+  K-->>A: crc、hw_cycles
+  A->>A: 與基準值比對 → 狀態轉換
+  A->>G: write LED 模式（0 / 1 / 2）
+  G->>U: LED 恆亮 / 閃爍 / 熄滅
+```
+
+| 步驟 | 執行者 | 做什麼 | 時間（實測 / 推算） |
+|---|---|---|---|
+| ① 按鈕中斷 | axi_gpio_0 → crc32-gpio-ctrl.ko | ISR 讀按鈕、清中斷、喚醒 app | 微秒等級 |
+| ② 開檔 | app | `open` + `flock`、配置 1 MB 讀檔 buffer | 小檔案 TotalTime 0.13～0.22 ms（含 ②～⑦，實測） |
+| ③ CLEAR | app → driver → IP | CRC 回到 0xFFFFFFFF、計數歸零 | 包含在 CalcTime |
+| ④ 讀檔 + write | app → driver | 每 1 MB：`read()` 檔案 → `write()` 給 driver → 複製到 DMA buffer | 50 MB 時 CPU 共約 74 ms（≈ 1.5 ms / MB，由 CPU 28% 推算） |
+| ⑤ DMA + CRC | axi_dma_0 → crc32_axis_0 | DDR → AXI4-Stream → 每 clock 4 bytes | 1 MB = 262,144 clocks = **5.243 ms**（@50 MHz，實測與理論相同） |
+| ⑥ 中斷 | crc32_axis_0 → crc32pl.ko | 每段結束 DONE → ISR W1C → 喚醒 | 50 MB 共 50 次 |
+| ⑦ 取結果 | app → driver | `ioctl(GET)` 讀 CRC_RESULT | 小檔案 CalcTime（③～⑦）約 0.02 ms（實測） |
+| ⑧ 比對 / 狀態 | app | 與基準比較，必要時寫基準檔 | 微秒等級 |
+| ⑨ LED | app → crc32-gpio-ctrl.ko → axi_gpio_1 | 寫 0 / 1 / 2，ALARM 時 kernel timer 每 0.25 s 切換 | 立即 |
+
+50 MB 時 ④（複製下一段）與 ⑤（傳輸上一段）透過 ping-pong 同時進行，所以總時間 265.5 ms ≈ ⑤ 的 262.1 ms，只多 1.3%。
+
+### 2.8 一個 clock 週期的細分（CRC32 IP 內部）
+IP 的 `s_axis_tready` 恆為 1，所以 TVALID = 1 的每個 clock 上升緣都收一拍：
+
+| 同一個 clock 內（組合邏輯） | 上升緣時（暫存器更新） |
+|---|---|
+| `crc32_core` 依 TKEEP 依序處理 byte0 → byte3，每個 byte：`x = state ^ byte`，做 8 次「右移，LSB=1 就 XOR 0xEDB88320」 | `crc_state ← crc_next`；`BYTE_CNT += TKEEP 的 1 個數`；`BEAT_CNT += 1`；若 TLAST = 1 → `DONE ← 1`（下一個 clock 起 irq = 1） |
+
+以 `"123456789"`（9 bytes，3 拍）為例，逐拍的暫存器值：
+
+| Clock | TDATA | TKEEP | TLAST | 處理的 bytes | crc_state（上升緣後） | CRC_RESULT（= ~state） |
+|---|---|---|---|---|---|---|
+| CLEAR 後 | — | — | — | — | 0xFFFFFFFF | 0x00000000 |
+| 1 | 0x34333231 | 1111 | 0 | "1234" | 0x641C1F5C | 0x9BE3E0A3 |
+| 2 | 0x38373635 | 1111 | 0 | "5678" | 0x651F2550 | 0x9AE0DAAF |
+| 3 | 0x??????39 | 0001 | 1 | "9" | 0x340BC6D9 | **0xCBF43926** ✅ |
+| 4 | — | — | — | — | 不變 | DONE = 1，irq = 1 |
+
+- TDATA[7:0] 是記憶體中的第一個 byte（little-endian），所以 "1234" 讀成 0x34333231。
+- 第 3 拍只有 1 byte 有效（TKEEP = 0001），其餘 3 個 byte 不參與計算（testbench 中故意放垃圾資料驗證）。
+- 3 個 clock 算完 9 bytes；資料連續時每 clock 4 bytes，50 MHz → 200 MB/s。
+
+---
+
 ## 3. Design
 
 ### 3.1 Block Design 連接
