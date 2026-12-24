@@ -186,7 +186,7 @@ cd ~/crc32-pl
 WITH_SAMBA=1 ./scripts/add_to_petalinux.sh ~/crc32_pl_linux ~/hw_crc32
 ```
 
-或手動：`petalinux-config -c rootfs` 勾選 `samba`、`dosfstools` 後 `petalinux-build`，只需更新 SD 卡的 `image.ub`。
+（PetaLinux 2018.3 的 rootfs 選單沒有 samba，腳本改在 `project-spec/meta-user/conf/petalinuxbsp.conf` 加入 `IMAGE_INSTALL_append = " samba dosfstools"`。）只需更新 SD 卡的 `image.ub`。
 
 ## 6. 後續維護
 

@@ -22,20 +22,15 @@ if [ ! -d "$PROJ/project-spec" ]; then
 fi
 cd "$PROJ"
 
-# 選用：WITH_SAMBA=1 會把 samba、dosfstools 加進 rootfs
-#   寫進 user-rootfsconfig（註冊套件）與 rootfs_config（勾選），
-#   接下來的 petalinux-config --oldconfig 會一起套用
+# 選用：WITH_SAMBA=1 會把 samba、dosfstools 裝進 rootfs
+#   PetaLinux 2018.3 的 rootfs 選單沒有 samba，user-rootfsconfig 也不會被讀取，
+#   所以直接在 petalinuxbsp.conf 加 IMAGE_INSTALL_append（Yocto 標準做法）
 if [ "${WITH_SAMBA:-0}" = "1" ]; then
-    echo "== 加入 samba / dosfstools 到 rootfs =="
-    UR=project-spec/meta-user/conf/user-rootfsconfig
-    RC=project-spec/configs/rootfs_config
-    touch "$UR"
-    for pkg in samba dosfstools; do
-        grep -qx "CONFIG_$pkg" "$UR" || echo "CONFIG_$pkg" >> "$UR"
-        sed -i "/^# CONFIG_$pkg is not set/d" "$RC"
-        grep -q "^CONFIG_$pkg=y" "$RC" || echo "CONFIG_$pkg=y" >> "$RC"
-    done
-    [ -n "$HDF_DIR" ] || petalinux-config --oldconfig
+    echo "== 加入 samba / dosfstools 到 rootfs（petalinuxbsp.conf）=="
+    BSP=project-spec/meta-user/conf/petalinuxbsp.conf
+    grep -q 'IMAGE_INSTALL_append.*samba' "$BSP" || \
+        echo 'IMAGE_INSTALL_append = " samba dosfstools"' >> "$BSP"
+    grep -n "IMAGE_INSTALL_append" "$BSP"
 fi
 
 if [ -n "$HDF_DIR" ]; then
@@ -87,11 +82,6 @@ if ! grep -q "ego,crc32-axis" "$DTSI"; then
     cat "$REPO/sw/linux/petalinux/crc32-nodes.dtsi" >> "$DTSI"
 fi
 
-if [ "${WITH_SAMBA:-0}" = "1" ]; then
-    grep -E "^CONFIG_(samba|dosfstools)=y" project-spec/configs/rootfs_config || \
-        { echo "!! samba 沒有被勾選：請執行 petalinux-config -c rootfs → user packages 手動勾選"; exit 1; }
-fi
-
 echo "== petalinux-build =="
 petalinux-build
 petalinux-package --boot --fsbl images/linux/zynq_fsbl.elf --fpga images/linux/system.bit --u-boot --force
@@ -100,5 +90,5 @@ echo "== 自動產生的節點 =="
 grep -B1 -A9 -E "crc32_axis_0|axi_dma_0:" components/plnx_workspace/device-tree/device-tree/pl.dtsi || \
     echo "!! pl.dtsi 找不到 crc32_axis_0，請改用 system-user.dtsi 裡註解掉的完整節點"
 echo "== rootfs 內容檢查 =="
-tar tzf images/linux/rootfs.tar.gz | grep -E "crc32pl.ko|bin/crc32bench|bin/crc32-guard-fsm-pl|bin/pl_test.sh|bin/smbd|sbin/smbd" || echo "!! rootfs 裡找不到 crc32pl.ko 或 crc32bench"
+tar tzf images/linux/rootfs.tar.gz | grep -E "crc32pl.ko|bin/crc32bench|bin/crc32-guard-fsm-pl|bin/pl_test.sh|bin/smbd|sbin/smbd|smbpasswd|fsck.vfat" || echo "!! rootfs 裡找不到 crc32pl.ko 或 crc32bench"
 echo "完成：把 images/linux/BOOT.BIN、image.ub 複製到 SD 卡"
