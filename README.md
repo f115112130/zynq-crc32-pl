@@ -262,6 +262,24 @@ cat /dev/crc32pl
 | 50MB | 同上 | 0xDD92ABBE，Match ✅ | ✅ 0xDD92ABBE |
 | Shell | `cat /tmp/test_1MB.bin > /dev/crc32pl; cat /dev/crc32pl` | `crc32=0xE6568D53 bytes=1048576` | `TODO` |
 
+### 4.4 PL 版狀態機實測（crc32-guard-fsm-pl，2026-12-24）
+`insmod crc32-gpio-ctrl.ko` 後執行 `crc32-guard-fsm-pl /dev/crc32_gpio /tmp/test.txt both &`，每次按鈕 1 都同時用 PL 與 PS 計算並比對：
+
+| 狀態 → 動作 | 檔案 | 結果 | LED |
+|---|---|---|---|
+| 開機 | — | `PL CRC32 IP OK (self-test "123456789" = 0xCBF43926)`；讀回既有基準 → SAFE | 恆亮 |
+| INIT → 按鈕 1 | 10 bytes | `INIT -> SAFE (Baseline established: 0xC80323C9)` | 恆亮 |
+| SAFE → 按鈕 1 | 修改後 14 bytes | `SAFE -> ALARM (Mismatch! Calc=0x074D8FFC vs Base=0xFDACD76E)` | 閃爍 |
+| ALARM → 按鈕 2 | — | `ALARM -> UNTRUSTED (Alarm muted, keep baseline 0xFDACD76E)` | 熄滅 |
+| UNTRUSTED → 按鈕 1 | 還原為 `HELLO` | `UNTRUSTED -> SAFE (Match baseline 0xFDACD76E)` | 恆亮 |
+| SAFE → 按鈕 1 | 修改後 10 bytes | `SAFE -> ALARM (Mismatch! Calc=0x87E5313B ...)` | 閃爍 |
+| ALARM → 按鈕 3 | — | `ALARM -> SAFE (Updated baseline to 0xFDACD76E)` | 恆亮 |
+| 非 ALARM 時按鈕 2 / 3 | — | `ignored in state ... (only active in ALARM)` | 不變 |
+
+- 所有計算 `[CRC32] PL vs PS: MATCH`。
+- 小檔案（6~14 bytes）PL CalcTime 約 0.02 ms、PS 約 0.002 ms（speed-up 0.07~0.14x）：固定開銷大於計算本身，與 5.1 節 1KB 的結果一致。
+- 狀態轉換顯示原本的狀態（例如 `UNTRUSTED -> SAFE`），PS 版會顯示成 `SAFE -> SAFE`。
+
 ---
 
 ## 5. PPA（Bonus）
