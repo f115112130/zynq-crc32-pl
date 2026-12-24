@@ -148,8 +148,12 @@ do_bench() {
         [ -f "$f" ] || { fail "找不到 $f，先執行 pl_test.sh gen"; return 1; }
         i=1
         while [ $i -le $N ]; do
+            # 冷讀取：PL、PS 各自先清 cache，兩邊都要從 USB 讀（both 會讓先跑的 PL 吃掉 USB 讀取）
             drop_cache
-            $FSM --once "$f" both 2>&1 | sed "s/^/[cold] /" >> "$LOG"
+            $FSM --once "$f" pl 2>&1 | sed "s/^/[cold] /" >> "$LOG"
+            drop_cache
+            $FSM --once "$f" sw 2>&1 | sed "s/^/[cold] /" >> "$LOG"
+            # 暖快取：資料已在記憶體，一次跑 both 並比對 PL / PS 結果
             $FSM --once "$f" both 2>&1 | sed "s/^/[warm] /" >> "$LOG"
             echo "  $s 第 $i/$N 次完成"
             i=$((i + 1))
