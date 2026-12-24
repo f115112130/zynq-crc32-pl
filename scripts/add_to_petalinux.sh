@@ -81,6 +81,10 @@ if ! grep -q "ego,crc32-axis" "$DTSI"; then
     echo "== 在 system-user.dtsi 末尾加入 CRC32 / DMA 節點（保留原有內容）=="
     cat "$REPO/sw/linux/petalinux/crc32-nodes.dtsi" >> "$DTSI"
 fi
+if ! grep -q "usb_phy0" "$DTSI"; then
+    echo "== 在 system-user.dtsi 加入 USB0 host 設定（dr_mode = host + ULPI PHY）=="
+    cat "$REPO/sw/linux/petalinux/usb-host.dtsi" >> "$DTSI"
+fi
 
 echo "== petalinux-build =="
 petalinux-build
