@@ -25,7 +25,7 @@ PS 端把 USB 隨身碟以 Samba 分享給區網電腦，並以 C 狀態機（IN
 
 CRC 全部與期待值相符，PL / PS 結果一致；PL 版狀態機（按鈕、LED）所有狀態轉換實測通過。
 
-快速導覽：[系統狀態機](#36-系統狀態機fsm) ｜ [Block Diagram](#31-block-design-連接) ｜ [APIs](#35-apis) ｜ [PS vs PL 比較](#55-ps-與-pl-的差異) ｜ [CPU 佔用率算法](#56-cpu-佔用率怎麼算)
+快速導覽：[Breakdown](#2-analysisbreakdown) ｜ [系統狀態機](#36-系統狀態機fsm) ｜ [Block Diagram](#31-block-design-連接) ｜ [APIs](#35-apis) ｜ [PS vs PL 比較](#55-ps-與-pl-的差異) ｜ [CPU 佔用率算法](#56-cpu-佔用率怎麼算)
 
 ---
 
@@ -89,20 +89,115 @@ AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENG
 
 ## 2. Analysis（Breakdown）
 
-| 模組 | 種類 | 工作 |
+### 2.1 由需求往下拆
+| 層級 | 內容 |
+|---|---|
+| 需求 | 監控 Samba 分享的檔案是否被竄改，用按鈕操作、LED 顯示狀態，並用 PL 硬體加速 CRC32 |
+| 功能 | ① 讀取檔案 ② 計算 CRC32 ③ 與基準值比對 ④ 狀態機（INIT / SAFE / ALARM / UNTRUSTED）⑤ 按鈕輸入 ⑥ LED 輸出 ⑦ 效能量測 |
+| 軟硬體分工 | 運算量大、規則固定的 ② 放 PL；需要檔案系統、流程判斷的 ①③④⑦ 放 PS（user space）；硬體存取 ⑤⑥ 與 DMA 控制放 PS（kernel driver） |
+| 模組 | 見 2.2 的樹狀圖，每個模組的 input / output 見 2.4 |
+
+### 2.2 Breakdown 樹狀圖
+
+```mermaid
+flowchart TD
+  SYS[CRC32 檔案完整性驗證系統]
+  SYS --> PL[PL 硬體<br/>Vivado Block Design]
+  SYS --> K[PS kernel space<br/>Linux driver]
+  SYS --> U[PS user space<br/>應用程式]
+
+  PL --> DMA[axi_dma_0<br/>Xilinx AXI DMA MM2S]
+  PL --> CRC[crc32_axis_0<br/>自製 CRC32 IP]
+  PL --> SMC[axi_smc<br/>DMA → S_AXI_HP0]
+  PL --> GPIO[axi_gpio_0 / axi_gpio_1<br/>按鈕 / LED（PS 組員）]
+  PL --> CC[xlconcat_0<br/>中斷合併]
+  CRC --> CRC1[AXI4-Lite 暫存器]
+  CRC --> CRC2[AXI4-Stream 接收]
+  CRC --> CRC3[crc32_core<br/>4 bytes / clock]
+  CRC --> CRC4[計數器]
+  CRC --> CRC5[DONE / 中斷邏輯]
+
+  K --> KD[crc32pl.ko]
+  K --> KG[crc32-gpio-ctrl.ko（PS 組員）]
+  KD --> KD1[DMA buffer 配置<br/>2 × 1 MB]
+  KD --> KD2[切段 + ping-pong]
+  KD --> KD3[DMA 啟動 / 錯誤處理]
+  KD --> KD4[中斷處理]
+  KD --> KD5["/dev/crc32pl 介面"]
+
+  U --> UF[crc32-guard-fsm-pl<br/>狀態機]
+  U --> UB[crc32bench<br/>量測]
+  U --> UL[pl_crc32.h<br/>函式庫]
+  UF --> UF1[自我測試]
+  UF --> UF2[按鈕事件處理]
+  UF --> UF3[PL / PS CRC 計算]
+  UF --> UF4[基準值存取]
+  UF --> UF5[LED 控制]
+```
+
+### 2.3 軟硬體分工（PS / PL partition）
+| 功能 | 放在哪裡 | 原因 |
 |---|---|---|
-| `axi_dma_0` | Xilinx IP | **AXI Master**：從 DDR 讀資料（HP0），轉成 AXI4-Stream |
-| `crc32_axis_top` | 自製 RTL，包成 IP `ego:user:crc32_axis:1.0`（BD 裡叫 `crc32_axis_0`） | AXI4-Stream 接收、AXI4-Lite 暫存器、計數器、中斷 |
-| └ `crc32_core` | 自製 RTL | 組合邏輯：一次處理 4 bytes（依 TKEEP 跳過無效 byte） |
-| `crc32pl.ko` | Linux driver | 配置 DMA buffer、切段、ping-pong、啟動 DMA、等中斷、讀結果 |
-| `pl_crc32.h` | C 函式庫 | 給 PS 狀態機呼叫的 `pl_crc32_file()` / `pl_crc32_buf()`，以及軟體版 `sw_crc32()` |
-| `crc32bench` | 測試程式 | 1KB / 1MB / 50MB：SW vs PL 時間、CPU 佔用率、結果比對 |
-| `crc32-guard-fsm-pl` | user-space app | PS 版 `crc32-guard-fsm` 的 PL 版：狀態機不變，CRC 改由 PL 計算 |
-| `crc32-gpio-ctrl.ko` | Linux driver（PS 組員） | 按鈕中斷、LED 模式（PS / PL 版共用，不需修改） |
+| CRC32 運算 | **PL**（crc32_axis_0） | 每個 byte 都要做相同的位元運算，硬體可以 4 bytes 平行處理；這是整個系統最耗時的部分 |
+| 資料搬移（DDR → IP） | **PL**（axi_dma_0） | 交給 DMA，CPU 不用逐 byte 搬；Xilinx IP 已處理好 AXI burst、4KB 邊界 |
+| DMA buffer、啟動 DMA、接中斷 | **PS kernel**（crc32pl.ko） | 需要實體位址連續的記憶體與中斷，只有 kernel 能做 |
+| 按鈕中斷、LED 閃爍 | **PS kernel**（crc32-gpio-ctrl.ko） | 中斷與計時器（閃爍）在 kernel 處理 |
+| 讀檔、狀態機、基準值 | **PS user space**（crc32-guard-fsm-pl） | 需要檔案系統（USB / Samba）與流程判斷，變動多，用軟體最有彈性 |
+| 效能量測 | **PS user space**（crc32bench） | 需要時間、CPU 時間統計 |
 
-為什麼用 AXI DMA + AXI4-Stream：CRC 是「一路往下讀」的串流運算，不需要隨機存取；AXI DMA 負責 AXI Master 的 burst / 4KB 邊界等細節，自製 IP 只需處理串流，兩週內可完成且容易驗證。
+### 2.4 子模組的 input / output
 
----
+**PL 硬體**
+| 模組 | Inputs | Outputs | 功能 |
+|---|---|---|---|
+| axi_dma_0 | S_AXI_LITE（SA、LENGTH、DMACR 暫存器）；M_AXI_MM2S 讀回的 DDR 資料 | M_AXIS_MM2S（TDATA 32-bit、TKEEP、TLAST、TVALID） | 依起始位址與長度讀 DDR，轉成資料流，最後一拍拉 TLAST |
+| crc32_axis_0 / AXI4-Lite 暫存器 | s_axi 寫入：CTRL（CLEAR、IRQ_EN）、STATUS（W1C） | s_axi 讀出：STATUS、CRC_RESULT、BYTE/BEAT/CYCLE_CNT、ID | CPU 控制與讀結果 |
+| crc32_axis_0 / AXI4-Stream 接收 | s_axis_tdata、tkeep、tlast、tvalid | s_axis_tready（恆為 1） | 每個 clock 收一拍 |
+| crc32_axis_0 / crc32_core | state_in（32-bit）、data（32-bit）、keep（4-bit） | state_out（32-bit） | 組合邏輯，依 keep 依序處理 byte0～byte3 |
+| crc32_axis_0 / 計數器 | 每拍的 TKEEP、TVALID | BYTE_CNT、BEAT_CNT、CYCLE_CNT | PPA 量測 |
+| crc32_axis_0 / DONE、中斷 | TLAST、IRQ_EN、STATUS W1C | DONE、irq（level high） | 每段傳輸結束通知 CPU |
+| xlconcat_0 | In0 = axi_gpio_0 中斷、In1 = crc32_axis_0/irq | IRQ_F2P[1:0] | 合併兩條中斷給 PS |
+
+**PS kernel（crc32pl.ko）**
+| 函式 | Inputs | Outputs | 功能 |
+|---|---|---|---|
+| `crc32pl_probe()` | device tree 的 reg、interrupts、`ego,dma` | /dev/crc32pl、2 × 1 MB DMA buffer | 檢查 ID、reset DMA、註冊中斷 |
+| `crc32pl_write()` | user 資料、長度 | 已送出的 bytes 數 | 每 1 MB 一段：複製到 buffer[cur] → 等上一段完成 → 啟動 DMA → 換 buffer |
+| `crc32pl_start()` | buffer 實體位址、長度 | 寫入 DMA_SA、DMA_LENGTH | 啟動一次 DMA 傳輸 |
+| `crc32pl_isr()` | crc32_axis_0 中斷 | STATUS W1C、complete() | 清中斷、喚醒等待的程式 |
+| `crc32pl_wait()` | completion、DMASR | 0 或 -EIO | 等傳輸完成，逾時或錯誤時 reset DMA |
+| `ioctl(CLEAR / GET)` | — | crc、bytes、beats、hw_cycles、transfers | 重設 CRC／取回結果 |
+
+**PS user space（crc32-guard-fsm-pl）**
+| 函式 | Inputs | Outputs | 功能 |
+|---|---|---|---|
+| 開機自我測試 | "123456789" | PL 可用 / 改用 PS | 結果須為 0xCBF43926 |
+| `compute_file_crc32_pl()` | 檔案路徑 | CRC、bytes、CalcTime、HwTime、DMA 次數 | 讀檔 1 MB 一塊 → write() 給 /dev/crc32pl → ioctl(GET) |
+| `compute_file_crc32_sw()` | 檔案路徑 | CRC、CalcTime | PS 查表法（對照組） |
+| 主迴圈（狀態機） | /dev/crc32_gpio 按鈕事件 `btn=N count=M` | 狀態、LED 模式、基準值檔案 | 依 3.6 節狀態圖轉換 |
+| `save_baseline()` / `load_baseline()` | CRC | /var/lib/crc32_guard/baseline.crc32 | 基準值持久化 |
+
+### 2.5 模組之間的介面
+| 介面 | 協定 / 形式 | 寬度 | 方向 |
+|---|---|---|---|
+| M_AXI_GP0 → ps7_0_axi_periph → DMA / CRC32 / GPIO | AXI4-Lite | 32-bit | PS → PL（暫存器讀寫） |
+| axi_dma_0 → axi_smc → S_AXI_HP0 | AXI4（burst 16） | 32-bit | PL 讀 DDR |
+| axi_dma_0 → crc32_axis_0 | AXI4-Stream | 32-bit + TKEEP + TLAST | PL 內部資料流 |
+| crc32_axis_0 → IRQ_F2P[1] | level 中斷 | 1-bit | PL → PS（GIC 62） |
+| axi_gpio_0 → IRQ_F2P[0] | 中斷 | 1-bit | PL → PS（GIC 61） |
+| app ↔ crc32pl.ko | /dev/crc32pl：write / ioctl / read | — | user ↔ kernel |
+| app ↔ crc32-gpio-ctrl.ko | /dev/crc32_gpio：read（按鈕事件）、write（LED 0/1/2） | — | user ↔ kernel |
+
+### 2.6 設計取捨
+| 選擇 | 原因 |
+|---|---|
+| AXI DMA + AXI4-Stream（不自己寫 AXI Master） | CRC 是循序讀取的串流運算，不需要隨機存取；DMA 處理 burst 與 4KB 邊界，自製 IP 只需處理串流，容易驗證 |
+| 每 clock 4 bytes | 和 32-bit 資料寬度相同，DMA 每拍送 4 bytes，IP 不會成為等待的一方（實測達理論值） |
+| CRC 跨傳輸累積、CLEAR 才重設 | 大檔案可切成多段 DMA，最後讀一次結果；不需一次配置 50 MB 連續記憶體 |
+| driver 2 × 1 MB ping-pong | 一塊在 DMA 傳輸時，CPU 同時把下一段複製到另一塊（50 MB 端到端只比純硬體多 1.3%） |
+| driver 直接操作 DMA 暫存器 | 比透過 Linux dmaengine 簡單、流程可控；device tree 把 axi_dma_0 的 compatible 改掉，避免 kernel 內建 driver 搶走 |
+| level 中斷 + W1C | 與 HW4 相同的做法，中斷不會遺失，ISR 寫 1 清除 |
+| 開機自我測試 + 自動改用 PS | PL 沒載入或結果錯誤時，系統仍能運作 |
 
 ## 3. Design
 
