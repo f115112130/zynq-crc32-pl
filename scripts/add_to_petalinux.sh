@@ -22,6 +22,22 @@ if [ ! -d "$PROJ/project-spec" ]; then
 fi
 cd "$PROJ"
 
+# 選用：WITH_SAMBA=1 會把 samba、dosfstools 加進 rootfs
+#   寫進 user-rootfsconfig（註冊套件）與 rootfs_config（勾選），
+#   接下來的 petalinux-config --oldconfig 會一起套用
+if [ "${WITH_SAMBA:-0}" = "1" ]; then
+    echo "== 加入 samba / dosfstools 到 rootfs =="
+    UR=project-spec/meta-user/conf/user-rootfsconfig
+    RC=project-spec/configs/rootfs_config
+    touch "$UR"
+    for pkg in samba dosfstools; do
+        grep -qx "CONFIG_$pkg" "$UR" || echo "CONFIG_$pkg" >> "$UR"
+        sed -i "/^# CONFIG_$pkg is not set/d" "$RC"
+        grep -q "^CONFIG_$pkg=y" "$RC" || echo "CONFIG_$pkg=y" >> "$RC"
+    done
+    [ -n "$HDF_DIR" ] || petalinux-config --oldconfig
+fi
+
 if [ -n "$HDF_DIR" ]; then
     echo "== 匯入硬體描述：$HDF_DIR =="
     petalinux-config --get-hw-description="$HDF_DIR" --oldconfig
@@ -71,20 +87,9 @@ if ! grep -q "ego,crc32-axis" "$DTSI"; then
     cat "$REPO/sw/linux/petalinux/crc32-nodes.dtsi" >> "$DTSI"
 fi
 
-# 選用：WITH_SAMBA=1 ./scripts/add_to_petalinux.sh ... 會把 samba、dosfstools 加進 rootfs
 if [ "${WITH_SAMBA:-0}" = "1" ]; then
-    echo "== 加入 samba / dosfstools 到 rootfs =="
-    UR=project-spec/meta-user/conf/user-rootfsconfig
-    for pkg in samba dosfstools; do
-        grep -q "^CONFIG_$pkg\$" "$UR" || echo "CONFIG_$pkg" >> "$UR"
-    done
-    petalinux-config -c rootfs --oldconfig >/dev/null
-    for pkg in samba dosfstools; do
-        sed -i "s/^# CONFIG_$pkg is not set/CONFIG_$pkg=y/" project-spec/configs/rootfs_config
-        grep -q "^CONFIG_$pkg=y" project-spec/configs/rootfs_config || echo "CONFIG_$pkg=y" >> project-spec/configs/rootfs_config
-    done
-    petalinux-config -c rootfs --oldconfig >/dev/null
-    grep -E "^CONFIG_(samba|dosfstools)=y" project-spec/configs/rootfs_config
+    grep -E "^CONFIG_(samba|dosfstools)=y" project-spec/configs/rootfs_config || \
+        { echo "!! samba 沒有被勾選：請執行 petalinux-config -c rootfs → user packages 手動勾選"; exit 1; }
 fi
 
 echo "== petalinux-build =="
