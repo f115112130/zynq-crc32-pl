@@ -97,7 +97,221 @@ AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENG
 | 軟硬體分工 | 運算量大、規則固定的 ② 放 PL；需要檔案系統、流程判斷的 ①③④⑦ 放 PS（user space）；硬體存取 ⑤⑥ 與 DMA 控制放 PS（kernel driver） |
 | 模組 | 見 2.2 的樹狀圖，每個模組的 input / output 見 2.4 |
 
-### 2.2 Breakdown（分層細分）
+### 2.2 設計 Breakdown（PS / PL）
+
+依課堂格式，系統拆成 **PS（軟體）** 與 **PL（硬體 IP）** 兩大塊，每一個葉節點都是一個「元件」，在 2.3 節列出它的 inputs / outputs / parameters / method / use case。
+
+```
+CRC32 網路檔案完整性驗證系統
+├── PS（軟體）
+│   ├── ① app：流程
+│   │   ├── ①-a FSM 互動 ………………………… crc32-guard-fsm-pl（按鈕 → 狀態機 → LED）
+│   │   └── ①-b CRC32 對照組 ……………………… PS 查表法 sw_crc32()、crc32bench、pl_test.sh
+│   ├── ② Samba ……………………………………………… smbd / nmbd，分享 /mnt/usb
+│   │   ├── ②-a eth driver ……………………… Linux macb（Cadence GEM）→ eth0
+│   │   └── ②-b file sys ………………………… vfat 掛載 /mnt/usb、page cache
+│   ├── ③ USB host driver ………………………… ChipIdea USB host + usb-storage → /dev/sda1
+│   ├── ④ CRC32 driver（Linux）………………… crc32pl.ko → /dev/crc32pl
+│   └── ⑤ LED + SW GPIO driver ………………… crc32-gpio-ctrl.ko → /dev/crc32_gpio
+└── PL（硬體 IP）
+    ├── ⑥ CRC32（soft IP）……………………… crc32_axis_0（自製）+ axi_dma_0 + axi_smc
+    ├── ⑦ USB host（Zynq hard IP）……………… PS7 USB0 控制器（MIO 28..39，ULPI PHY）
+    ├── ⑧ Ethernet（Zynq hard IP）…………… PS7 GEM0（MIO 16..27 RGMII，MDIO 52..53）
+    └── ⑨ LED + SW GPIO（AXI）………………… axi_gpio_0（3 顆按鈕）、axi_gpio_1（LED）
+```
+
+> ⑦、⑧ 是 Zynq 晶片內建的硬體控制器（實體位於 PS 側，在 Vivado 的 MIO 設定中開啟），依課堂分類與其他硬體 IP 放在同一層；⑥、⑨ 位於 FPGA 可程式邏輯。
+
+```mermaid
+flowchart LR
+  subgraph PS[PS 軟體]
+    direction TB
+    A1["① app：流程<br/>①-a FSM 互動<br/>①-b CRC32 對照組"]
+    S["② Samba<br/>②-a eth driver<br/>②-b file sys"]
+    U["③ USB host driver"]
+    C["④ CRC32 driver"]
+    G["⑤ LED + SW GPIO driver"]
+  end
+  subgraph HW[PL / 硬體 IP]
+    direction TB
+    CI["⑥ CRC32 soft IP<br/>+ AXI DMA"]
+    UH["⑦ USB host<br/>Zynq hard IP"]
+    EH["⑧ Ethernet<br/>Zynq hard IP"]
+    GI["⑨ LED + SW GPIO<br/>AXI GPIO"]
+  end
+  A1 --> C --> CI
+  A1 --> G --> GI
+  A1 -- 讀檔 --> S
+  S --> EH
+  S --> U --> UH
+  PC[電腦 A / B] <-- SMB --> EH
+  USB[(USB 隨身碟)] --- UH
+```
+
+| 對應關係（軟體元件 → 它驅動的硬體） | 中間的介面 |
+|---|---|
+| ④ CRC32 driver → ⑥ CRC32 soft IP | AXI4-Lite 暫存器（0x43C0_0000、DMA 0x4040_0000）、IRQ_F2P[1] |
+| ⑤ LED + SW GPIO driver → ⑨ AXI GPIO | AXI4-Lite 暫存器（0x4120_0000、0x4121_0000）、IRQ_F2P[0] |
+| ②-a eth driver → ⑧ Ethernet | GEM 暫存器 0xE000_B000、GIC 54 |
+| ③ USB host driver → ⑦ USB host | USB0 暫存器 0xE000_2000、GIC 53 |
+| ① app → ④、⑤ | `/dev/crc32pl`、`/dev/crc32_gpio`（read / write / ioctl） |
+| ① app → ②-b file sys | `open` / `read` / `flock` 檔案 `/mnt/usb/...` |
+
+### 2.3 元件規格（inputs / outputs / parameters / method / use case）
+
+#### ①-a app：FSM 互動 — `crc32-guard-fsm-pl`
+| 項目 | 內容 |
+|---|---|
+| 種類 | user-space 程式（C），`sw/linux/app/crc32-guard-fsm-pl.c` |
+| inputs | 按鈕事件：`read(/dev/crc32_gpio)` 回傳 `"btn=N count=M\n"`（N = 1/2/3）；受監控檔案 `/mnt/usb/test.txt`；基準值檔 `/var/lib/crc32_guard/baseline.crc32` |
+| outputs | LED 模式：`write(/dev/crc32_gpio, "0"/"1"/"2")`（熄滅 / 恆亮 / 閃爍）；終端機 log：`[EVENT]`、`[CRC32-PL]`、`[CRC32-PS]`、`[FSM]`；更新後的基準值檔 |
+| parameters | `argv[1]` gpio 裝置（預設 `/dev/crc32_gpio`）；`argv[2]` 檔案（預設 `/mnt/usb/test.txt`）；`argv[3]` 計算引擎 `pl`（預設）/ `sw` / `both`；`--once <file> [engine]` 量測模式；`PL_CLK_MHZ = 50` |
+| method | ① 以 "123456789" 自我測試 PL（須為 0xCBF43926，否則改用 `sw`）② 讀回基準值 → 有則 SAFE、無則 INIT ③ 阻塞等待按鈕 ④ 按鈕 1：計算 CRC → INIT 時存為基準 → 否則比對：相同 SAFE、不同 ALARM ⑤ 按鈕 2（僅 ALARM）：→ UNTRUSTED，保留舊基準 ⑥ 按鈕 3（僅 ALARM）：目前 CRC 存為新基準 → SAFE ⑦ 寫 LED 模式，回到 ③ |
+| use case | `crc32-guard-fsm-pl /dev/crc32_gpio /mnt/usb/test.txt both` → PC B 經 Samba 改檔 → 按鈕 1 → `SAFE -> ALARM (Mismatch!)`，LED 閃爍 |
+
+#### ①-b app：CRC32 對照組 — `sw_crc32()`、`crc32bench`、`pl_test.sh`
+| 項目 | 內容 |
+|---|---|
+| 種類 | C 函式（`pl_crc32.h`）、量測程式（`crc32bench.c`）、測試腳本（`pl_test.sh`） |
+| inputs | 資料緩衝區或檔案路徑；`crc32bench` 的檔案清單；`pl_test.sh` 的子指令 |
+| outputs | CRC32 值；比較表（SW / PL 時間、MB/s、CPU %、加速倍數、是否一致）；`/mnt/usb/pl_logs/*.log`、`*_report.md` |
+| parameters | 多項式 0xEDB88320（reflected）、初值 / XorOut 0xFFFFFFFF、256-entry 表；`crc32bench -n`（次數，預設 10）、`-f`（PL 時脈，填 50）；`pl_test.sh bench N`（每組次數，預設 5） |
+| method | 查表法：`crc = table[(crc ^ b) & 0xFF] ^ (crc >> 8)`，結束後 XOR 0xFFFFFFFF；量測：資料先讀入記憶體 → 用 `CLOCK_MONOTONIC` 量經過時間、`CLOCK_PROCESS_CPUTIME_ID` 量 CPU 時間 → 重複取平均 → 與 PL 結果比對 |
+| use case | `crc32bench -t` → `SW / PL crc32("123456789") = 0xCBF43926 OK`；`crc32bench -f 50 /tmp/test_50MB.bin` → PS 790 ms、PL 266 ms、2.98x |
+
+API：
+
+| 函式 | inputs | outputs |
+|---|---|---|
+| `uint32_t sw_crc32(const void *buf, size_t len)` | 資料、長度 | CRC32 |
+| `uint32_t sw_crc32_update(uint32_t crc, const void *buf, size_t len)` | 目前狀態、資料、長度 | 新狀態（分段計算用，最後 XOR 0xFFFFFFFF） |
+| `int pl_crc32_buf(const void *buf, size_t len, uint32_t *crc)` | 資料、長度 | `*crc`；回傳 0 成功、-1 失敗 |
+| `int pl_crc32_file(const char *path, uint32_t *crc)` | 檔案路徑 | `*crc`；回傳 0 成功、-1 失敗 |
+
+#### ② Samba — `smbd` / `nmbd`
+| 項目 | 內容 |
+|---|---|
+| 種類 | user-space 服務（samba 4.6.7，PetaLinux rootfs 套件） |
+| inputs | 電腦 A / B 的 SMB 連線（TCP 445 / 139，經 eth0）；設定檔 `/etc/samba/smb.conf`；帳號資料（`smbpasswd`） |
+| outputs | 對 `/mnt/usb` 的檔案讀寫（經 file sys） |
+| parameters | `[usb_share]`：`path = /mnt/usb`、`writable = yes`、`valid users = sambauser`、`create mask = 0666`、`directory mask = 0777`；`[global]`：`security = user`、`map to guest = Bad User` |
+| method | ① 建立 `sambauser` 並 `smbpasswd -a` 設密碼 ② 寫 `smb.conf`、`testparm -s` 檢查 ③ `/etc/init.d/samba start` ④ 電腦連線 `\\<Zynq_IP>\usb_share` 讀寫檔案 |
+| use case | `pl_test.sh setup` → 電腦 A 存入 `test.txt`、電腦 B 修改 → 板端 `cat /mnt/usb/test.txt` 看到修改內容 |
+
+#### ②-a eth driver — Linux `macb`（Cadence GEM）
+| 項目 | 內容 |
+|---|---|
+| 種類 | Linux 內建 driver（built-in），device tree `&gem0 { status = "okay"; phy-mode = "rgmii-id"; }` |
+| inputs | ⑧ GEM0 收到的封包（DMA 到記憶體 + 中斷 GIC 54）；TCP/IP stack 要送出的封包 |
+| outputs | 網路介面 `eth0`（給 Samba、SSH、udhcpc 使用） |
+| parameters | 暫存器 0xE000_B000；phy-mode `rgmii-id`；MAC 位址（未指定時每次開機隨機）；IP 由 `udhcpc -i eth0` 取得 |
+| method | probe → 透過 MDIO 找到 PHY → 建立 eth0 → 收送封包以 DMA descriptor + 中斷完成 |
+| use case | `udhcpc -i eth0` → `ifconfig eth0` 出現 `inet addr` 與 `RUNNING` → 電腦連 `\\IP\usb_share` |
+
+#### ②-b file sys — vfat、`/mnt/usb`、page cache
+| 項目 | 內容 |
+|---|---|
+| 種類 | Linux VFS + vfat 檔案系統（built-in） |
+| inputs | 區塊裝置 `/dev/sda1`（③ 提供）；app 與 Samba 的 `open` / `read` / `write` |
+| outputs | 檔案內容（第一次從 USB 讀，之後由 page cache 提供） |
+| parameters | `mount -t vfat -o uid=<sambauser>,gid=65534,umask=0000 /dev/sda1 /mnt/usb`；`/proc/sys/vm/drop_caches`（量測冷讀取時清除快取） |
+| method | 掛載 → 檔案讀寫經 page cache → `sync` 寫回 USB；app 讀檔時加 `flock(LOCK_SH)` 避免與 Samba 寫入衝突 |
+| use case | 冷讀取：`sync; echo 3 > /proc/sys/vm/drop_caches` 後讀檔（從 USB 讀）；暖快取：再讀一次（從記憶體讀） |
+
+#### ③ USB host driver — ChipIdea USB host + usb-storage
+| 項目 | 內容 |
+|---|---|
+| 種類 | Linux 內建 driver（built-in）：Zynq USB（ChipIdea `ci_hdrc`）+ EHCI + `usb-storage` + SCSI disk |
+| inputs | ⑦ USB0 控制器的中斷（GIC 53）與資料；插入的 USB 隨身碟 |
+| outputs | 區塊裝置 `/dev/sda`、`/dev/sda1`；開機自動掛載點 `/run/media/sda1` |
+| parameters | 暫存器 0xE000_2000；device tree `&usb0 { dr_mode = "host"; }`；USB 2.0 |
+| method | 偵測裝置 → 列舉（enumerate）→ usb-storage 當成 SCSI 磁碟 → 產生 `/dev/sda1` |
+| use case | 插入隨身碟 → `dmesg \| tail` 出現 `sda: sda1` → `pl_test.sh setup` 卸載 `/run/media/sda1` 並重新掛載到 `/mnt/usb` |
+
+#### ④ CRC32 driver（Linux）— `crc32pl.ko`
+| 項目 | 內容 |
+|---|---|
+| 種類 | Linux kernel module（out-of-tree），`sw/linux/driver/crc32_pl.c` |
+| inputs | user 資料（`write()`）；`ioctl` 指令；⑥ 的中斷（IRQ_F2P[1] = GIC 62）；device tree：`reg = <0x43c00000 0x10000>`、`interrupts = <0 30 4>`、`ego,dma = <&axi_dma_0>` |
+| outputs | `/dev/crc32pl`；`struct crc32pl_result { crc, bytes, beats, hw_cycles, transfers, chunk_size, total_bytes }`；`read()` 文字結果 `crc32=0x... bytes=...` |
+| parameters | module 參數 `chunk_kb`（預設 1024 → 2 × 1 MB DMA buffer）；逾時 2000 ms；DMA mask 32-bit |
+| method | probe：檢查 ID = 0x43524333 → reset DMA → 註冊中斷 → 配置 DMA buffer；write：切成 1 MB → `copy_from_user` 到 buffer[cur] → 等上一段中斷 → 寫 DMA `SA`、`LENGTH` 開始傳輸 → 換 buffer；ISR：讀 STATUS → W1C 清中斷 → `complete()`；GET：等最後一段 → 讀 `CRC_RESULT` 等暫存器 |
+| use case | `cat /mnt/usb/test_1MB.txt > /dev/crc32pl; cat /dev/crc32pl` → `crc32=0xE6568D53 bytes=1048576 transfers=1 ...` |
+
+API：
+
+| 操作 | inputs | outputs |
+|---|---|---|
+| `open("/dev/crc32pl", O_RDWR)` | （`O_TRUNC` 時自動 CLEAR） | fd；同時只允許一個使用者（否則 `EBUSY`） |
+| `write(fd, buf, len)` | 任意長度、可多次 | 已送出 bytes 數；CRC 跨多次 write 累積 |
+| `ioctl(fd, CRC32PL_IOC_CLEAR)` | — | CRC 回到初值、計數歸零 |
+| `ioctl(fd, CRC32PL_IOC_GET, &res)` | — | 等最後一段完成，填入 `res`；錯誤回傳 `-EIO` |
+| `read(fd, buf, n)` | — | 文字結果 |
+
+#### ⑤ LED + SW GPIO driver — `crc32-gpio-ctrl.ko`（PS 組員）
+| 項目 | 內容 |
+|---|---|
+| 種類 | Linux kernel module，`sw/linux/ps_shared/crc32-gpio-ctrl.c`（PS / PL 版共用，未修改） |
+| inputs | ⑨ axi_gpio_0 的中斷（IRQ_F2P[0] = GIC 61）與按鈕值；app 寫入的 LED 模式 |
+| outputs | `/dev/crc32_gpio`：`read()` 回傳 `"btn=N count=M\n"`；axi_gpio_1 DATA（LED 0 / 1） |
+| parameters | device tree compatible `crc32,btns-gpio`、`crc32,status-led`；3 顆按鈕（mask 0x07）、`BTN_ACTIVE_LOW = 0`；閃爍週期 HZ/4（約 2 Hz）；AXI GPIO 暫存器 DATA 0x000、TRI 0x004、GIER 0x11C、IPISR 0x120、IPIER 0x128 |
+| method | init：以 compatible 找到兩個 GPIO → 設定方向（按鈕輸入、LED 輸出）→ 清除並開啟中斷；ISR：讀 IPISR → 讀按鈕 → W1C → 記錄按鈕編號與次數 → 喚醒 `read()`；write：`"0"` 熄滅、`"1"` 恆亮、`"2"` 啟動 kernel timer 閃爍 |
+| use case | `insmod crc32-gpio-ctrl.ko` → `cat /dev/crc32_gpio`，按下按鈕 1 → 印出 `btn=1 count=1` |
+
+#### ⑥ CRC32（soft IP）— `crc32_axis_0`（+ `axi_dma_0`、`axi_smc`）
+| 項目 | 內容 |
+|---|---|
+| 種類 | 自製 RTL（Verilog），包成 Vivado IP `ego:user:crc32_axis:1.0`；搭配 Xilinx AXI DMA（MM2S）與 AXI SmartConnect |
+| inputs | `s_axis_tdata[31:0]`、`s_axis_tkeep[3:0]`、`s_axis_tlast`、`s_axis_tvalid`（來自 axi_dma_0）；`s_axi_*`（AXI4-Lite 暫存器寫入）；`aclk`（FCLK_CLK0 = 50 MHz）、`aresetn` |
+| outputs | `s_axis_tready`（恆為 1）；`s_axi_rdata`（暫存器讀出）；`irq`（level high → xlconcat_0/In1） |
+| parameters | `C_S_AXI_ADDR_WIDTH = 5`；基底位址 0x43C0_0000；CRC 參數同 ①-b；DMA：simple mode、MM2S only、32-bit、burst 16、長度暫存器 23 bit（單次 ≤ 8 MB）、基底 0x4040_0000 |
+| method | 每個 TVALID 的 clock：`crc_state ← crc32_core(crc_state, TDATA, TKEEP)`（依 TKEEP 處理 byte0→byte3，每 byte 8 次右移 / XOR 0xEDB88320）；BYTE / BEAT / CYCLE 計數；TLAST → DONE = 1 → `irq = IRQ_EN & DONE`；CLEAR → state = 0xFFFFFFFF；`CRC_RESULT = ~crc_state` |
+| use case | 3 拍送入 "123456789"（TKEEP 1111、1111、0001 + TLAST）→ 第 3 拍後 `CRC_RESULT = 0xCBF43926`、irq = 1 |
+
+暫存器（API）：
+
+| Offset | 名稱 | 存取 | 內容 |
+|---|---|---|---|
+| 0x00 | CTRL | R/W | [0] CLEAR（寫 1 自動清除）、[1] IRQ_EN |
+| 0x04 | STATUS | R / W1C | [0] BUSY、[1] DONE |
+| 0x08 | CRC_RESULT | R | 自 CLEAR 以來所有資料的 CRC32 |
+| 0x0C | BYTE_CNT | R | 收到的 bytes 數 |
+| 0x10 | BEAT_CNT | R | 收到的 beats 數 |
+| 0x14 | CYCLE_CNT | R | 傳輸期間的 clock 數 |
+| 0x18 | ID | R | 0x43524333（"CRC3"） |
+| DMA 0x00 / 0x04 / 0x18 / 0x28 | MM2S_DMACR / DMASR / SA / LENGTH | R/W | 啟動（RS）、重設、狀態、來源位址、長度（寫入即開始） |
+
+#### ⑦ USB host（Zynq hard IP）— PS7 USB0
+| 項目 | 內容 |
+|---|---|
+| 種類 | Zynq 內建 USB 2.0 控制器（Vivado ZYNQ7 Processing System 設定開啟） |
+| inputs | USB 隨身碟的資料（經外部 ULPI PHY）；③ driver 寫入的暫存器與 DMA descriptor |
+| outputs | 中斷 GIC 53；資料 DMA 到 DDR |
+| parameters | `PCW_USB0_PERIPHERAL_ENABLE = 1`；MIO 28..39（ULPI）；Host 模式；暫存器 0xE000_2000 |
+| method | 由 ③ 設定成 host 模式 → 偵測 / 列舉裝置 → 依 USB 協定以 DMA 傳輸區塊資料 |
+| use case | 插入隨身碟 → 板子出現 `/dev/sda1` |
+
+#### ⑧ Ethernet（Zynq hard IP）— PS7 GEM0
+| 項目 | 內容 |
+|---|---|
+| 種類 | Zynq 內建 Gigabit Ethernet MAC（Cadence GEM） |
+| inputs | 網路線上的封包（經外部 RGMII PHY）；②-a driver 設定的暫存器與 DMA descriptor |
+| outputs | 中斷 GIC 54；封包 DMA 到 DDR |
+| parameters | `PCW_ENET0_PERIPHERAL_ENABLE = 1`；MIO 16..27（RGMII）、MDIO MIO 52..53；暫存器 0xE000_B000 |
+| method | 收：PHY → GEM → DMA 寫入記憶體 → 中斷；送：driver 寫 descriptor → GEM 以 DMA 讀出 → PHY |
+| use case | 板子取得 IP 後，電腦以 SMB 連線讀寫 `\\IP\usb_share` |
+
+#### ⑨ LED + SW GPIO（AXI）— `axi_gpio_0`、`axi_gpio_1`（PS 組員）
+| 項目 | 內容 |
+|---|---|
+| 種類 | Xilinx AXI GPIO IP × 2（位於 PL） |
+| inputs | axi_gpio_0：3 顆按鈕 `btns_3bits_tri_i[2:0]`（N15、P16、R18）；兩者的 AXI4-Lite 暫存器寫入 |
+| outputs | axi_gpio_0：`ip2intc_irpt` → xlconcat_0/In0 → IRQ_F2P[0]（GIC 61）；axi_gpio_1：LED `status_led_tri_o[0]`（T22） |
+| parameters | axi_gpio_0：`C_GPIO_WIDTH = 3`、`C_ALL_INPUTS = 1`、`C_INTERRUPT_PRESENT = 1`、0x4120_0000；axi_gpio_1：`C_GPIO_WIDTH = 1`、`C_ALL_OUTPUTS = 1`、0x4121_0000；LVCMOS33 |
+| method | 按鈕電位改變 → IPISR 置位 → 中斷；寫 DATA 暫存器 → LED 腳位輸出 |
+| use case | 按下按鈕 1 → GIC 61 中斷 → ⑤ 回報 `btn=1`；⑤ 寫 DATA = 1 → LED 亮 |
+
+### 2.4 分層架構圖
 由外往內分成 4 層，每層一張圖，下一層只展開上一層的一個方塊。
 
 #### Level 0：系統與外部
@@ -191,7 +405,7 @@ flowchart TD
   LED --> EV
 ```
 
-### 2.3 軟硬體分工（PS / PL partition）
+### 2.5 軟硬體分工（PS / PL partition）
 | 功能 | 放在哪裡 | 原因 |
 |---|---|---|
 | CRC32 運算 | **PL**（crc32_axis_0） | 每個 byte 都要做相同的位元運算，硬體可以 4 bytes 平行處理；這是整個系統最耗時的部分 |
@@ -201,39 +415,7 @@ flowchart TD
 | 讀檔、狀態機、基準值 | **PS user space**（crc32-guard-fsm-pl） | 需要檔案系統（USB / Samba）與流程判斷，變動多，用軟體最有彈性 |
 | 效能量測 | **PS user space**（crc32bench） | 需要時間、CPU 時間統計 |
 
-### 2.4 子模組的 input / output
-
-**PL 硬體**
-| 模組 | Inputs | Outputs | 功能 |
-|---|---|---|---|
-| axi_dma_0 | S_AXI_LITE（SA、LENGTH、DMACR 暫存器）；M_AXI_MM2S 讀回的 DDR 資料 | M_AXIS_MM2S（TDATA 32-bit、TKEEP、TLAST、TVALID） | 依起始位址與長度讀 DDR，轉成資料流，最後一拍拉 TLAST |
-| crc32_axis_0 / AXI4-Lite 暫存器 | s_axi 寫入：CTRL（CLEAR、IRQ_EN）、STATUS（W1C） | s_axi 讀出：STATUS、CRC_RESULT、BYTE/BEAT/CYCLE_CNT、ID | CPU 控制與讀結果 |
-| crc32_axis_0 / AXI4-Stream 接收 | s_axis_tdata、tkeep、tlast、tvalid | s_axis_tready（恆為 1） | 每個 clock 收一拍 |
-| crc32_axis_0 / crc32_core | state_in（32-bit）、data（32-bit）、keep（4-bit） | state_out（32-bit） | 組合邏輯，依 keep 依序處理 byte0～byte3 |
-| crc32_axis_0 / 計數器 | 每拍的 TKEEP、TVALID | BYTE_CNT、BEAT_CNT、CYCLE_CNT | PPA 量測 |
-| crc32_axis_0 / DONE、中斷 | TLAST、IRQ_EN、STATUS W1C | DONE、irq（level high） | 每段傳輸結束通知 CPU |
-| xlconcat_0 | In0 = axi_gpio_0 中斷、In1 = crc32_axis_0/irq | IRQ_F2P[1:0] | 合併兩條中斷給 PS |
-
-**PS kernel（crc32pl.ko）**
-| 函式 | Inputs | Outputs | 功能 |
-|---|---|---|---|
-| `crc32pl_probe()` | device tree 的 reg、interrupts、`ego,dma` | /dev/crc32pl、2 × 1 MB DMA buffer | 檢查 ID、reset DMA、註冊中斷 |
-| `crc32pl_write()` | user 資料、長度 | 已送出的 bytes 數 | 每 1 MB 一段：複製到 buffer[cur] → 等上一段完成 → 啟動 DMA → 換 buffer |
-| `crc32pl_start()` | buffer 實體位址、長度 | 寫入 DMA_SA、DMA_LENGTH | 啟動一次 DMA 傳輸 |
-| `crc32pl_isr()` | crc32_axis_0 中斷 | STATUS W1C、complete() | 清中斷、喚醒等待的程式 |
-| `crc32pl_wait()` | completion、DMASR | 0 或 -EIO | 等傳輸完成，逾時或錯誤時 reset DMA |
-| `ioctl(CLEAR / GET)` | — | crc、bytes、beats、hw_cycles、transfers | 重設 CRC／取回結果 |
-
-**PS user space（crc32-guard-fsm-pl）**
-| 函式 | Inputs | Outputs | 功能 |
-|---|---|---|---|
-| 開機自我測試 | "123456789" | PL 可用 / 改用 PS | 結果須為 0xCBF43926 |
-| `compute_file_crc32_pl()` | 檔案路徑 | CRC、bytes、CalcTime、HwTime、DMA 次數 | 讀檔 1 MB 一塊 → write() 給 /dev/crc32pl → ioctl(GET) |
-| `compute_file_crc32_sw()` | 檔案路徑 | CRC、CalcTime | PS 查表法（對照組） |
-| 主迴圈（狀態機） | /dev/crc32_gpio 按鈕事件 `btn=N count=M` | 狀態、LED 模式、基準值檔案 | 依 3.6 節狀態圖轉換 |
-| `save_baseline()` / `load_baseline()` | CRC | /var/lib/crc32_guard/baseline.crc32 | 基準值持久化 |
-
-### 2.5 模組之間的介面
+### 2.6 模組之間的介面
 | 介面 | 協定 / 形式 | 寬度 | 方向 |
 |---|---|---|---|
 | M_AXI_GP0 → ps7_0_axi_periph → DMA / CRC32 / GPIO | AXI4-Lite | 32-bit | PS → PL（暫存器讀寫） |
@@ -244,7 +426,7 @@ flowchart TD
 | app ↔ crc32pl.ko | /dev/crc32pl：write / ioctl / read | — | user ↔ kernel |
 | app ↔ crc32-gpio-ctrl.ko | /dev/crc32_gpio：read（按鈕事件）、write（LED 0/1/2） | — | user ↔ kernel |
 
-### 2.6 設計取捨
+### 2.7 設計取捨
 | 選擇 | 原因 |
 |---|---|
 | AXI DMA + AXI4-Stream（不自己寫 AXI Master） | CRC 是循序讀取的串流運算，不需要隨機存取；DMA 處理 burst 與 4KB 邊界，自製 IP 只需處理串流，容易驗證 |
@@ -255,7 +437,7 @@ flowchart TD
 | level 中斷 + W1C | 與 HW4 相同的做法，中斷不會遺失，ISR 寫 1 清除 |
 | 開機自我測試 + 自動改用 PS | PL 沒載入或結果錯誤時，系統仍能運作 |
 
-### 2.7 一次驗證週期的細分（按下按鈕 1 → LED 改變）
+### 2.8 一次驗證週期的細分（按下按鈕 1 → LED 改變）
 
 ```mermaid
 sequenceDiagram
@@ -299,7 +481,7 @@ sequenceDiagram
 
 50 MB 時 ④（複製下一段）與 ⑤（傳輸上一段）透過 ping-pong 同時進行，所以總時間 265.5 ms ≈ ⑤ 的 262.1 ms，只多 1.3%。
 
-### 2.8 一個 clock 週期的細分（CRC32 IP 內部）
+### 2.9 一個 clock 週期的細分（CRC32 IP 內部）
 IP 的 `s_axis_tready` 恆為 1，所以 TVALID = 1 的每個 clock 上升緣都收一拍：
 
 | 同一個 clock 內（組合邏輯） | 上升緣時（暫存器更新） |
