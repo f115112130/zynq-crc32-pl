@@ -254,12 +254,12 @@ cat /dev/crc32pl
 ### 4.3 上板測試（期待 vs 量測）
 | 測試 | 指令 | 期待 | 量測 |
 |---|---|---|---|
-| driver 載入 | `dmesg \| grep crc32pl` | `CRC32 PL ready: /dev/crc32pl, ... irq NN, chunk 1024 KB x2` | `TODO` |
-| 中斷 | `cat /proc/interrupts \| grep crc32pl` | GIC 62，每次 DMA 傳輸 +1 | `TODO` |
-| 檢查值 | `crc32bench -t` | SW、PL 都是 0xCBF43926 | `TODO` |
-| 1KB | `crc32bench /tmp/test_1KB.bin` | 0x4AC297AA，Match ✅ | `TODO` |
-| 1MB | 同上 | 0xE6568D53，Match ✅ | `TODO` |
-| 50MB | 同上 | 0xDD92ABBE，Match ✅ | `TODO` |
+| driver 載入 | `dmesg \| grep crc32pl` | `CRC32 PL ready: /dev/crc32pl, ... irq NN, chunk 1024 KB x2` | ✅ `CRC32 PL ready: /dev/crc32pl, crc 0x43c00000, irq 46, chunk 1024 KB x2` |
+| 中斷 | `cat /proc/interrupts \| grep crc32pl` | GIC 62，每次 DMA 傳輸 +1 | ✅ `46: 171 GIC-0 62 Level crc32pl` |
+| 檢查值 | `crc32bench -t` | SW、PL 都是 0xCBF43926 | ✅ SW、PL 都是 0xCBF43926 |
+| 1KB | `crc32bench /tmp/test_1KB.bin` | 0x4AC297AA，Match ✅ | ✅ 0x4AC297AA |
+| 1MB | 同上 | 0xE6568D53，Match ✅ | ✅ 0xE6568D53 |
+| 50MB | 同上 | 0xDD92ABBE，Match ✅ | ✅ 0xDD92ABBE |
 | Shell | `cat /tmp/test_1MB.bin > /dev/crc32pl; cat /dev/crc32pl` | `crc32=0xE6568D53 bytes=1048576` | `TODO` |
 
 ---
@@ -276,13 +276,22 @@ cat /dev/crc32pl
 
 **RTL 模擬**（256 KB、每段 64 KB）：TVALID 沒有空檔時 **4.000 B/clock**；20% 空檔時 3.207 B/clock，也就是 IP 本身不會拖慢，速度取決於 DMA / DDR 供資料的速度。
 
-**實機量測**（執行 `crc32bench -f <FCLK MHz> /tmp/test_*.bin` 後把表格貼上）：
+**實機量測**（2026-12-24，ego-xz7，FCLK_CLK0 = 50 MHz，`crc32bench -f 50`，1KB/1MB 各 10 次、50MB 3 次取平均）：
 
-| 檔案 | SW 時間 | SW CPU % | PL 時間（端到端） | PL CPU % | PL 純硬體時間 | Speed-up |
-|---|---|---|---|---|---|---|
-| 1KB | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` |
-| 1MB | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` |
-| 50MB | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` | `TODO` |
+| 檔案 | SW 時間 | SW MB/s | SW CPU % | PL 時間（端到端） | PL MB/s | PL CPU % | PL 純硬體時間 | Speed-up | CRC32 | 一致 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1KB | 0.015 ms | 70.0 | 98 | 0.028 ms | 37.0 | 75 | 0.005 ms | 0.53x | 0x4AC297AA | ✅ |
+| 1MB | 15.813 ms | 66.3 | 100 | 6.666 ms | 157.3 | 21 | 5.243 ms | 2.37x | 0xE6568D53 | ✅ |
+| 50MB | 790.166 ms | 66.4 | 100 | 265.506 ms | 197.5 | 28 | 262.144 ms | **2.98x** | 0xDD92ABBE | ✅ |
+
+**分析：**
+- **正確性**：三個檔案的 CRC 都等於 4.2 節的期待值，PL 與 PS 結果一致；`crc32bench -t` 的 PL 結果為 0xCBF43926。
+- **IP 達到理論速度**：50MB 純硬體時間 262.144 ms = 52,428,800 B ÷ 4 B/clock ÷ 50 MHz，1MB 的 5.243 ms 也完全符合，表示 DMA 經 HP0 供資料的速度跟得上 IP，IP 每個 clock 都收到 4 bytes，沒有任何等待。
+- **端到端接近硬體上限**：50MB 端到端 265.5 ms，只比純硬體多 1.3%（driver 的 ping-pong 讓複製與 DMA 同時進行），吞吐量 197.5 MB/s ≈ 理論 200 MB/s。
+- **CPU 釋放**：SW 版 CPU 100%；PL 版 1MB / 50MB 只用 21% / 28%（只花在把資料複製到 DMA buffer），其餘時間 CPU 可做別的事。
+- **小檔案的交叉點**：1KB 時 PL 反而較慢（0.53x），因為系統呼叫、啟動 DMA、等中斷的固定成本（約 0.02 ms）大於計算本身；1MB 起 PL 明顯較快。
+- **中斷次數**：`/proc/interrupts` 中 crc32pl（GIC 62）共 171 次 = 自我測試 1 + 1KB 10 + 1MB 10 + 50MB 3×50 段，與 driver 每 1 MB 一次 DMA 傳輸的設計相符。
+- **進一步加速**：IP 已是瓶頸（4 B/clock），把 FCLK_CLK0 提高到 100 MHz，理論可再快約 2 倍（需確認 timing）。
 
 - **SW**：PS Cortex-A9 跑 256-entry 查表法（同 `compute_crc32()`）。
 - **PL 端到端**：包含 `copy_from_user` 到 DMA buffer、DMA、等中斷、讀結果。
