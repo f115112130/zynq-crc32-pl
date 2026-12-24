@@ -16,6 +16,17 @@ PS 端把 USB 隨身碟以 Samba 分享給區網電腦，並以 C 狀態機（IN
                                        CRC_RESULT ─> crc32_guard_fsm
 ```
 
+### 實機結果摘要（2026-12-24，ego-xz7，FCLK 50 MHz）
+| 檔案 | PS 軟體 | PL 硬體（端到端） | 加速 | CPU 佔用率 |
+|---|---|---|---|---|
+| 1 KB | 0.015 ms | 0.028 ms | 0.53x | 98% → 75% |
+| 1 MB | 15.8 ms | 6.7 ms | 2.37x | 100% → 21% |
+| 50 MB | 790 ms | 266 ms | **2.98x** | 100% → **28%** |
+
+CRC 全部與期待值相符，PL / PS 結果一致；PL 版狀態機（按鈕、LED）所有狀態轉換實測通過。
+
+快速導覽：[系統狀態機](#36-系統狀態機fsm) ｜ [Block Diagram](#31-block-design-連接) ｜ [APIs](#35-apis) ｜ [PS vs PL 比較](#55-ps-與-pl-的差異) ｜ [CPU 佔用率算法](#56-cpu-佔用率怎麼算)
+
 ---
 
 ## 1. Specifications
@@ -96,6 +107,11 @@ AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENG
 ## 3. Design
 
 ### 3.1 Block Design 連接
+
+![Vivado Block Design](docs/img/block_design.png)
+
+*Vivado Block Design（Final_SAMBA_CRC32_PL）：`axi_dma_0` → `crc32_axis_0`，`irq` → `xlconcat_0/In1`，DMA 經 AXI SmartConnect（`axi_smc`）接 `S_AXI_HP0`。*
+
 
 ```mermaid
 flowchart LR
@@ -220,6 +236,48 @@ cat /mnt/usb/file.bin > /dev/crc32pl
 cat /dev/crc32pl
 ```
 
+#### `crc32-guard-fsm-pl [gpio_dev] [file] [pl|sw|both]`（狀態機程式）
+| 項目 | 內容 |
+|---|---|
+| inputs | `gpio_dev`：按鈕 / LED 裝置（預設 `/dev/crc32_gpio`）；`file`：要監控的檔案（預設 `/mnt/usb/test.txt`） |
+| outputs | 終端機 log（`[EVENT]`、`[CRC32-PL]`、`[CRC32-PS]`、`[FSM]`）、LED 狀態、基準值檔案 |
+| parameters | `pl`（預設，硬體計算）、`sw`（PS 軟體）、`both`（兩者都算並比對，展示用） |
+| method | ① 開機以 "123456789" 自我測試 PL，失敗自動改用 `sw` ② 讀回基準值決定 INIT / SAFE ③ 阻塞讀取按鈕事件 ④ 依 3.6 節狀態機處理，按鈕 1 時呼叫 PL 計算 CRC ⑤ 寫入 LED 模式 |
+| use case | `crc32-guard-fsm-pl /dev/crc32_gpio /mnt/usb/report.pdf both &` |
+
+### 3.6 系統狀態機（FSM）
+`crc32-guard-fsm-pl`（由 PS 組員的 `crc32-guard-fsm` 修改，狀態與按鈕定義相同）：
+
+```mermaid
+stateDiagram-v2
+  [*] --> INIT: 沒有基準值
+  [*] --> SAFE: 讀到已存的基準值
+  INIT --> SAFE: 按鈕 1 / 計算 CRC 存為基準值
+  SAFE --> SAFE: 按鈕 1 / CRC 與基準相同
+  SAFE --> ALARM: 按鈕 1 / CRC 與基準不同
+  ALARM --> ALARM: 按鈕 1 / 仍然不同
+  ALARM --> SAFE: 按鈕 1 / 檔案已還原
+  ALARM --> UNTRUSTED: 按鈕 2 / 解除警報，保留舊基準
+  ALARM --> SAFE: 按鈕 3 / 目前 CRC 成為新基準
+  UNTRUSTED --> SAFE: 按鈕 1 / CRC 與基準相同
+  UNTRUSTED --> ALARM: 按鈕 1 / 仍然不同
+```
+
+| 狀態 | 意義 | LED（`/dev/crc32_gpio` 寫入值） |
+|---|---|---|
+| INIT | 尚未建立基準值 | 熄滅（0） |
+| SAFE | 檔案與基準值一致 | 恆亮（1） |
+| ALARM | 檔案被修改 | 閃爍（2，約 2 Hz） |
+| UNTRUSTED | 警報已解除，但檔案仍不可信 | 熄滅（0） |
+
+| 按鈕 | 名稱 | 作用 |
+|---|---|---|
+| 1 | Verify | 計算 CRC32（PL 硬體），INIT 時存成基準值，其他狀態與基準比對 |
+| 2 | Ack / Mute | 只在 ALARM 有效：解除警報，保留舊基準 |
+| 3 | Update / Trust | 只在 ALARM 有效：把目前 CRC 存成新基準 |
+
+基準值存在 `/var/lib/crc32_guard/baseline.crc32`，程式重新啟動時讀回。
+
 ---
 
 ## 4. Verification
@@ -336,6 +394,51 @@ Vivado：Report Power，記錄 Total On-Chip Power、PS7、以及 `crc32_axis_0`
 - DMA 開 Scatter-Gather，一次送多段，減少中斷次數。
 - 64-bit HP + 8 bytes/clock 的 CRC 核心。
 
+### 5.5 PS 與 PL 的差異
+| | PS（軟體，`crc32-guard-fsm`） | PL（硬體，`crc32-guard-fsm-pl`） |
+|---|---|---|
+| 誰在算 | ARM Cortex-A9 | FPGA 上的 CRC32 IP（`crc32_axis_0`） |
+| 怎麼算 | 256-entry 查表：每個 byte 讀取、XOR、查表、位移、XOR、迴圈，約 10 個 CPU clock / byte | 32 次位元運算展開成 XOR 電路，**1 clock 處理 4 bytes** |
+| 時脈 | 約 667 MHz | 50 MHz |
+| 實測速度 | 66 MB/s | **197.5 MB/s**（理論 200 MB/s） |
+| 資料搬移 | CPU 逐 byte 讀 | **AXI DMA** 經 HP0 直接從 DDR 送進 IP |
+| 完成通知 | 迴圈結束 | **中斷**（GIC 62） |
+| CPU 佔用率（50 MB） | 100% | **28%** |
+| 小檔案（1 KB） | **較快**（0.015 ms） | 較慢（0.028 ms），固定開銷 > 計算時間 |
+| 彈性 | 改程式即可 | 改電路、重新產生 bitstream |
+| 資源成本 | 不佔 FPGA | CRC32 IP ≈ 319 LUT、169 FF（Yosys 估計），另加 AXI DMA |
+
+PL 時脈只有 CPU 的約 1/13，卻快了約 3 倍，原因是**平行化**：硬體 1 個 clock 完成 4 bytes，CPU 約需 40 個 clock。
+
+**PL 的優勢**
+1. **速度**：50 MB 從 790 ms 降到 266 ms（2.98x），IP 已達理論極限；FCLK 提高到 100 MHz 理論上可再快約 2 倍。
+2. **釋放 CPU**：板子同時要跑 Samba、網路、按鈕監控；CRC 交給硬體後 CPU 有 70% 以上的時間可以服務其他工作，驗證大檔案時檔案分享不會變慢。
+3. **延遲穩定**：硬體每 clock 固定 4 bytes，不受 CPU 負載影響（50 MB 純硬體時間正好 262.144 ms）。
+4. **省電潛力**：CPU 等待時睡眠，專用電路完成相同工作。
+
+**PL 的限制**：小檔案沒有優勢（可設門檻：小檔案用 PS、大檔案用 PL）；剩下的 CPU 佔用主要是把資料複製到 DMA buffer，改用 `mmap` 可再降低。
+
+### 5.6 CPU 佔用率怎麼算
+`crc32bench.c` 在計算前後讀兩種時鐘：
+
+```
+CPU 佔用率 = 程式用掉的 CPU 時間（CLOCK_PROCESS_CPUTIME_ID）÷ 經過時間（CLOCK_MONOTONIC）× 100%
+```
+
+| 時鐘 | 量的是 |
+|---|---|
+| `CLOCK_MONOTONIC` | 經過的時間（像碼表） |
+| `CLOCK_PROCESS_CPUTIME_ID` | CPU 實際為這個程式工作的時間（user + kernel），**睡眠等待不算** |
+
+以 50 MB 為例：
+
+| | 經過時間 | CPU 時間 | CPU 佔用率 |
+|---|---|---|---|
+| PS 軟體 | 790 ms | ≈ 790 ms | **100%**（一直在跑查表迴圈） |
+| PL 硬體 | 265.5 ms | ≈ 74 ms | **28%** |
+
+PL 版的 CPU 只做兩件事：把資料 `copy_from_user` 到 DMA buffer、寫暫存器啟動 DMA；接著 driver 呼叫 `wait_for_completion` **讓程式睡眠**，由 CRC32 IP 計算，算完以中斷喚醒。睡眠期間不計入 CPU 時間，所以 28% 幾乎都是「搬資料」，不是「算 CRC」。
+
 ---
 
 ## 6. Code
@@ -358,7 +461,10 @@ crc32-pl/
 │   ├── ps_shared/crc32-gpio-ctrl.c  # PS 組員的按鈕 / LED driver（未修改，PS / PL 共用）
 │   └── petalinux/system-user.dtsi, crc32-nodes.dtsi, crc32-gpio-nodes.dtsi
 ├── scripts/add_to_petalinux.sh  # driver + app + device tree 加進 PetaLinux 並 build
-└── docs/sim_results.md
+└── docs/
+    ├── sim_results.md            # RTL 模擬結果
+    ├── img/block_design.png      # Vivado Block Design 截圖
+    └── CRC32_PL_工作紀錄.pdf      # 工作紀錄
 ```
 
 ---
