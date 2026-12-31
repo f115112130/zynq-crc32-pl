@@ -90,7 +90,7 @@ AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENG
 
 | # | 類別 | 驗收項目 | 驗收標準 | 驗證方法 | 結果 |
 |---|---|---|---|---|---|
-| A1 | 功能 | CRC32 正確性 | `"123456789"` = 0xCBF43926；1KB / 1MB / 50MB 與期待值、PS 結果 100% 相同 | RTL 模擬比對 zlib；`crc32bench -t`；`pl_test.sh bench` | ✅ 模擬 19/19；實機 90 次計算全對（4.1、5.1-2） |
+| A1 | 功能 | CRC32 正確性 | `"123456789"` = 0xCBF43926；1KB / 1MB / 50MB 與期待值、PS 結果 100% 相同 | RTL 模擬比對 zlib；`crc32bench -t`；`pl_test.sh bench` | ✅ 模擬 19/19；實機兩輪 bench 共 120 次計算（PL 60、PS 60）全對（4.1、5.1-2） |
 | A2 | 功能 | 任意長度 | 長度不是 4 的倍數也正確 | 模擬 1/2/3/5/7 bytes、每段 333 bytes；實機 11~13 bytes 檔案 | ✅（4.1、4.5） |
 | A3 | 功能 | 狀態機 | INIT / SAFE / ALARM / UNTRUSTED 所有轉換與按鈕忽略規則符合 3.6 節 | `pl_test.sh fsm`，Windows 經 Samba 改檔 | ✅ 9/9（4.5） |
 | A4 | 介面 | Linux driver | `write` / `ioctl` / `read`、`cat` 都能使用；中斷計數正確 | `cat file > /dev/crc32pl; cat /dev/crc32pl`；`/proc/interrupts` | ✅（4.3） |
