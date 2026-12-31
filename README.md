@@ -1080,7 +1080,7 @@ app 不直接存取 IP 的實體位址，因為 AXI DMA 需要「實體位址連
 | 量測結果冷讀取 = 暖快取 | 隨身碟沒掛上，`/mnt/usb` 只是 RAM 裡的資料夾 | `pl_test.sh` 加 `need_usb`：沒掛載就停止（`ALLOW_RAM=1` 才允許） |
 | 冷讀取 PL 比 PS 慢很多（0.43x） | `--once both` 先跑 PL，PL 把檔案從 USB 讀進 page cache，PS 接著讀的是記憶體 | 冷讀取改成 PL、PS 分開跑，每次前都 `drop_caches` |
 | 50 MB「CalcTime 加速 7.3x」 | PL 的 `write()` 放進 DMA buffer 就返回，運算和下一段 `read()` 重疊，CalcTime 比硬體時間還短 | 改用 PS CalcTime ÷ PL HwTime（約 3.2x），`write()` 時間另列為「PL 送資料」 |
-| Windows 登入 Samba 出現錯誤 86 / 1326 | ① 重設密碼後舊的 smbd 沒被停掉（init 腳本 `stop` 顯示 `kill: No such process`）；② smbd 剛啟動的幾秒內登入會失敗 | `killall smbd` 後再啟動（`pl_test.sh setup` 已改）；啟動後等約 10 秒再 `net use`，失敗就重試；`cmdkey /add:192.168.50.87 /user:sambauser /pass:1234` 讓檔案總管直接用此帳號 |
+| Windows 11 登入 Samba 時好時壞（錯誤 86 / 1326，開檔時跳密碼視窗） | 原 smb.conf 用 `map to guest = Bad User`：Windows 11 常先拿本機帳號試，被當成訪客，而 Win11 封鎖訪客；另外重設密碼後舊的 smbd 沒被停掉（init 腳本 `stop` 顯示 `kill: No such process`） | smb.conf 改為 `map to guest = Never`、`server min protocol = SMB2`、`server signing = auto`、`netbios name = CRC32PL`、關閉印表機；`killall smbd` 後再啟動並等 5 秒（`pl_test.sh setup` 已改）。改完後連續多次 `net use` / `net use /delete` 全部成功。log 中的 `Failed to fetch domain sid for WORKGROUP` 為單機模式的正常訊息，與此無關 |
 | 檔案不存在後，狀態機一直只用 PS | `compute_file_crc32()` 把「開檔失敗」當成 PL 故障，永久切到 PS | PL 函式開檔失敗回傳 -2，不切換；PL 真的失敗時只有那一次改用 PS |
 | 學校網路拿不到 IP | 學校為固定 IP，未登記的裝置 DHCP 拿不到位址 | 改在家用路由器下測（DHCP 192.168.50.x）；或板子與電腦直連，雙方手動設 192.168.10.x |
 | rootfs 裡沒有 Samba | PetaLinux 2018.3 rootfs 選單沒有 samba，`user-rootfsconfig` 也不會被讀 | `petalinuxbsp.conf` 加 `IMAGE_INSTALL_append = " samba dosfstools"`（`WITH_SAMBA=1`） |
