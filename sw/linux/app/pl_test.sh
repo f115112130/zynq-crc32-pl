@@ -76,13 +76,25 @@ do_setup() {
     printf '%s\n%s\n' "$SAMBA_PASS" "$SAMBA_PASS" | smbpasswd -s -a "$SAMBA_USER" >/dev/null && \
         smbpasswd -e "$SAMBA_USER" >/dev/null && ok "Samba 帳號 $SAMBA_USER（密碼 $SAMBA_PASS）"
     [ -f /etc/samba/smb.conf ] && [ ! -f /etc/samba/smb.conf.orig ] && cp /etc/samba/smb.conf /etc/samba/smb.conf.orig
-    mkdir -p /etc/samba
+    mkdir -p /etc/samba /var/log/samba
     cat > /etc/samba/smb.conf <<EOF
 [global]
 workgroup = WORKGROUP
+netbios name = CRC32PL
 server role = standalone server
-map to guest = Bad User
 security = user
+passdb backend = tdbsam
+# Windows 11 會先拿自己的登入帳號試；Bad User 會把它變成訪客，而 Win11 封鎖訪客 → 跳密碼錯誤
+map to guest = Never
+server min protocol = SMB2
+server signing = auto
+load printers = no
+printing = bsd
+printcap name = /dev/null
+disable spoolss = yes
+log file = /var/log/samba/log.%m
+max log size = 200
+log level = 2
 
 [usb_share]
 path = $USB_DIR
@@ -101,7 +113,9 @@ EOF
     sleep 1
     /etc/init.d/samba start >/dev/null 2>&1
     sleep 1
-    if ps | grep -v grep | grep -q smbd; then ok "smbd 已啟動"; else fail "smbd 沒有啟動"; fi
+    sleep 5                                   # smbd 剛啟動的幾秒內登入會失敗
+    n=$(ps | grep -v grep | grep -c "smbd -D")
+    if [ "$n" -ge 1 ]; then ok "smbd 已啟動（等 5 秒後再從 Windows 連線）"; else fail "smbd 沒有啟動"; fi
     IP=$(ifconfig eth0 2>/dev/null | sed -n 's/.*inet addr:\([0-9.]*\).*/\1/p')
     if [ -n "$IP" ]; then
         ok "電腦連線：\\\\$IP\\usb_share（帳號 $SAMBA_USER / $SAMBA_PASS）"
