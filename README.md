@@ -840,7 +840,7 @@ Vivado 2018.3 implementation 後 `report_utilization -hierarchical`（2026-12-31
 | **佔用率** | | **3.83%** | 0.46% | **2.40%** | **0.71%** |
 
 **分析：**
-- **CRC32 IP 很小**：258 LUT（0.48%）、169 FF（0.16%）、不用 BRAM / DSP。查表法每 clock 要處理 4 bytes，但 RTL 把 4 次查表展開成組合邏輯的 XOR 網路，不需要 256 格的記憶體表。Yosys 預估 ≈319 LUT / 169 FF，FF 與實際完全相同（32-bit CRC 暫存器 + 計數器 + AXI-Lite 暫存器）。
+- **CRC32 IP 很小**：258 LUT（0.48%）、169 FF（0.16%）、不用 BRAM / DSP。硬體不用查表：`crc32_core.v` 把每個 byte 的 8 次「右移 + 條件 XOR 0xEDB88320」、4 bytes 共 32 步展開成組合邏輯，合成後化簡成一組 XOR 網路，所以不需要 256 格的記憶體表。Yosys 預估 ≈319 LUT / 169 FF，FF 與實際完全相同（32-bit CRC 暫存器 + 計數器 + AXI-Lite 暫存器）。
 - **搬資料的成本比算 CRC 大**：DMA + SmartConnect 共 1,096 LUT、1,560 FF、1 個 BRAM（DMA 的 FIFO），是 CRC IP 的 4 倍以上。加速器的面積大部分花在「把資料從 DDR 送進 PL」。
 - **加入 PL 後的增量**：2,040 − 621 = **+1,419 LUT**、2,557 − 822 = **+1,735 FF**、+1 BRAM，仍只用了晶片不到 4%，剩下的空間足夠再放更寬（8 bytes/clock）的 CRC 核心或其他加速器。
 
