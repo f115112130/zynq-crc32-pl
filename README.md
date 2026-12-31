@@ -718,7 +718,7 @@ stateDiagram-v2
 | 1KB | `crc32bench /tmp/test_1KB.bin` | 0x4AC297AA，Match ✅ | ✅ 0x4AC297AA |
 | 1MB | 同上 | 0xE6568D53，Match ✅ | ✅ 0xE6568D53 |
 | 50MB | 同上 | 0xDD92ABBE，Match ✅ | ✅ 0xDD92ABBE |
-| Shell | `cat /mnt/usb/test_1MB.txt > /dev/crc32pl; cat /dev/crc32pl` | `crc32=0xE6568D53 bytes=1048576` | ✅ `crc32=0xE6568D53 bytes=1048576 transfers=256 hw_cycles=262146`（`cat` 每次 write 4 KB → 1 MB ÷ 4 KB = 256 次 DMA；1 MB ÷ 4 B = 262,144 cycles，另 2 個是跨段的固定開銷） |
+| Shell | `cat /mnt/usb/test_1MB.txt > /dev/crc32pl; cat /dev/crc32pl` | `crc32=0xE6568D53 bytes=1048576` | ✅ `crc32=0xE6568D53 bytes=1048576 transfers=256 hw_cycles=262146`（`cat` 每次 write 4 KB → 1 MB ÷ 4 KB = 256 次 DMA；1 MB ÷ 4 B = 262,144 cycles，實測只多 2 個 cycle） |
 | USB host | 插隨身碟後 `dmesg` | `ci_hdrc ... EHCI Host Controller`、`sda: sda1` | ✅ `Found SMSC USB3320 ULPI transceiver`、`usb 1-1.2: new high-speed USB device`、`sda: sda1`（63.3 GB，vfat） |
 | Ethernet | `udhcpc -i eth0` | `macb ... link up` | ✅ `macb e000b000.ethernet eth0: link up (1000/Full)`、`Lease of 192.168.50.87 obtained` |
 | Samba | `pl_test.sh setup`；Windows `net use \\192.168.50.87\usb_share /user:sambauser 1234` | smbd 啟動、Windows 可讀寫 | ✅ smbd log：`sam authentication for user [sambauser] succeeded`、`connect to service usb_share`；Windows 可開啟 `pl_logs`、建立與修改 `test.txt` |
