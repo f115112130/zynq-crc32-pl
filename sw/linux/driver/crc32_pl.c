@@ -314,6 +314,12 @@ static int crc32pl_probe(struct platform_device *pdev)
 	ret = dma_set_coherent_mask(&pdev->dev, DMA_BIT_MASK(32));
 	if (ret)
 		goto err_unmap;
+	/* chunk_kb = 0 would make write() loop forever; > 8191 KB overflows the
+	 * 23-bit DMA LENGTH register (max 8,388,607 bytes) */
+	if (chunk_kb < 1 || chunk_kb > 8191) {
+		dev_warn(&pdev->dev, "chunk_kb=%u out of range 1..8191, using 1024\n", chunk_kb);
+		chunk_kb = 1024;
+	}
 	d->chunk = (size_t)chunk_kb * 1024;
 	for (i = 0; i < 2; i++) {
 		d->buf[i] = dmam_alloc_coherent(&pdev->dev, d->chunk, &d->buf_phys[i], GFP_KERNEL);

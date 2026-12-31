@@ -4,7 +4,7 @@
  *   crc32bench -g [dir]            generate test_1KB.bin / test_1MB.bin / test_50MB.bin
  *   crc32bench [opts] file...      measure every file, print a Markdown table
  *     -n iters   repetitions per file (default 10, 50MB files use min(iters,3))
- *     -f mhz     PL clock (FCLK_CLK0) for the hw_cycles -> time conversion (default 100)
+ *     -f mhz     PL clock (FCLK_CLK0) for the hw_cycles -> time conversion (default 50, SAMBA_CRC32_PL)
  *     -q         only print "file SW=0x... PL=0x... MATCH/MISMATCH"
  *   crc32bench -t                  self-test: "123456789" -> 0xCBF43926 on SW and PL
  *
@@ -88,7 +88,7 @@ static int self_test(void)
 int main(int argc, char **argv)
 {
 	int iters = 10, quiet = 0, opt, rc = 0;
-	double mhz = 100.0;
+	double mhz = 50.0;                 /* FCLK_CLK0 of SAMBA_CRC32_PL */
 
 	while ((opt = getopt(argc, argv, "gn:f:qt")) != -1) {
 		switch (opt) {

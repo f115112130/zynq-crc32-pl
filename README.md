@@ -1410,3 +1410,25 @@ udhcpc -i eth0                               # 拿到新 IP：192.168.50.88
 - 開機訊息的 `duplicate address detected` 就是 MAC / IP 衝突的直接證據，不能忽略。
 - 實驗室多人使用同一套 PetaLinux 專案時，每塊板子都要設定不同的 MAC。
 
+
+### 9.2 程式碼審查（2026-12-31）
+逐一檢查 RTL、driver、app 後找到的問題。
+
+**已修正（GitHub 上的版本）**
+
+| # | 檔案 | 問題 | 會怎樣 | 修正 |
+|---|---|---|---|---|
+| B1 | `crc32_pl.c` | module 參數 `chunk_kb` 沒檢查範圍 | `insmod crc32pl.ko chunk_kb=0`：`write()` 每次送 0 bytes，**在 kernel 裡無限迴圈**並一直佔著 mutex；`chunk_kb` > 8191：超過 DMA LENGTH 暫存器的 23 bit，長度被截斷，CRC 算錯 | probe 時檢查 1..8191，超出範圍改回 1024 並印警告 |
+| B2 | `crc32bench.c` | `-f` 預設 100 MHz，但本專案 FCLK_CLK0 = 50 MHz | 忘了加 `-f 50` 時，「PL hw-only time」只有實際的一半 | 預設改為 50 |
+| B3 | `crc32-guard-fsm-pl.c` | 目標檔案不存在時，當成「PL 故障」，之後永久改用 PS | 狀態機之後都不再用 PL（12-31 實測遇到） | 開檔 / `flock` 失敗回傳 -2，不切換；PL 真的失敗時只有那一次改用 PS |
+
+**已知限制（沒有影響目前的測試，報告中說明）**
+
+| # | 位置 | 說明 | 為什麼目前沒問題 / 改進方式 |
+|---|---|---|---|
+| L1 | `crc32_axis_top.v` AXI4-Lite 寫入 | 要求 AWVALID 與 WVALID **同時**為 1 才接受寫入；AXI 規格允許兩者分開到達 | PS GP0 經 interconnect 送出時兩者同時到達，實測 CLEAR / W1C 都正常。改進：分別鎖存 AW 與 W |
+| L2 | `crc32_axis_top.v` | 忽略 `WSTRB`、只支援 32-bit 寫入 | driver 都用 `iowrite32` |
+| L3 | `crc32_pl.c` `crc32pl_start()` | 等 DMA idle 最多 100 µs，逾時仍會啟動下一段 | 上一段已收到 TLAST 中斷，DMA 幾乎立即 idle；改進：逾時回傳錯誤 |
+| L4 | 狀態機按鈕 3 | 「信任修改」用的是**上一次按鈕 1 算出的 CRC**，不是按下按鈕 3 當下的檔案 | 與 PS 組員的原始設計相同；若 ALARM 後檔案又被改，下次按鈕 1 會再進 ALARM。改進：按鈕 3 時重新計算 |
+| L5 | `crc32-gpio-ctrl.c`（PS 組員） | 沒有按鈕防彈跳，事件只用一個旗標保存，連續快速按鍵只會讀到最後一次 | log 中 `irq count` 偶爾跳號（如 4 → 6）即為此現象；對狀態機無害。改進：加 20 ms 防彈跳或事件佇列 |
+| L6 | `CYCLE_CNT`、`BYTE_CNT` | 32 bit，超過 4 GB 或約 86 秒（50 MHz）會溢位 | 本專案最大 50 MB；`total_bytes` 在 driver 用 64 bit 另外計算 |

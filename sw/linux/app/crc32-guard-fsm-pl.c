@@ -245,7 +245,7 @@ static int compute_file_crc32_pl(const char *path, struct crc_report *rep)
     if (flock(fd, LOCK_SH) != 0) {
         perror("flock target file");
         close(fd);
-        return -1;
+        return -2;   /* 檔案問題，不是 PL 問題 */
     }
 
     /* 每次驗證才開 /dev/crc32pl（driver 同時只允許一個使用者，用完就關） */
