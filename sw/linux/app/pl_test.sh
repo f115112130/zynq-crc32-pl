@@ -111,6 +111,8 @@ EOF
     /etc/init.d/samba stop  >/dev/null 2>&1
     killall smbd nmbd >/dev/null 2>&1
     sleep 1
+    # rootfs 在 RAM，開機後這些資料夾可能不存在 → smbd 拿不到 domain SID，登入時好時壞
+    mkdir -p /var/lib/samba/private /var/run/samba /var/lock /var/cache/samba /var/log/samba
     /etc/init.d/samba start >/dev/null 2>&1
     sleep 1
     sleep 5                                   # smbd 剛啟動的幾秒內登入會失敗
