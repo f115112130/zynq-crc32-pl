@@ -721,7 +721,7 @@ stateDiagram-v2
 | Shell | `cat /tmp/test_1MB.bin > /dev/crc32pl; cat /dev/crc32pl` | `crc32=0xE6568D53 bytes=1048576` | `TODO` |
 | USB host | 插隨身碟後 `dmesg` | `ci_hdrc ... EHCI Host Controller`、`sda: sda1` | ✅ `Found SMSC USB3320 ULPI transceiver`、`usb 1-1.2: new high-speed USB device`、`sda: sda1`（63.3 GB，vfat） |
 | Ethernet | `udhcpc -i eth0` | `macb ... link up` | ✅ `macb e000b000.ethernet eth0: link up (1000/Full)`、`Lease of 192.168.50.87 obtained` |
-| Samba | `pl_test.sh setup` | smbd 啟動、`\\IP\usb_share` | ✅ `smbd 已啟動`、USB 掛載到 `/mnt/usb` |
+| Samba | `pl_test.sh setup`；Windows `net use \\192.168.50.87\usb_share /user:sambauser 1234` | smbd 啟動、Windows 可讀寫 | ✅ smbd log：`sam authentication for user [sambauser] succeeded`、`connect to service usb_share`；Windows 可開啟 `pl_logs`、建立與修改 `test.txt` |
 | USB 檔案 CRC | `pl_test.sh bench 5` | 三個檔案 PL = PS = 期待值 | ✅ 45 次全部正確（見 5.1-2） |
 
 ### 4.4 PL 版狀態機實測（crc32-guard-fsm-pl，2026-12-24）
@@ -741,6 +741,25 @@ stateDiagram-v2
 - 所有計算 `[CRC32] PL vs PS: MATCH`。
 - 小檔案（6~14 bytes）PL CalcTime 約 0.02 ms、PS 約 0.002 ms（speed-up 0.07~0.14x）：固定開銷大於計算本身，與 5.1 節 1KB 的結果一致。
 - 狀態轉換顯示原本的狀態（例如 `UNTRUSTED -> SAFE`），PS 版會顯示成 `SAFE -> SAFE`。
+
+### 4.5 完整系統實測：Windows → Samba → USB → PL 狀態機（2026-12-31）
+板子 `192.168.50.87`，Windows（F223-PC33，192.168.50.112）以 `sambauser` 登入 `\\192.168.50.87\usb_share`，在隨身碟上編輯 `test.txt`；板子執行 `pl_test.sh fsm /mnt/usb/test.txt`（`crc32-guard-fsm-pl ... both`），每次按鈕 1 都由 PL 計算、PS 比對。log：`/mnt/usb/pl_logs/fsm_20261224_092238.log`。
+
+| # | 狀態 → 動作 | 檔案（Windows 經 Samba 編輯） | PL CRC32 | 結果 | LED |
+|---|---|---|---|---|---|
+| 1 | INIT → 按鈕 1 | 11 bytes | 0x87E5865B | `INIT -> SAFE (Baseline established: 0x87E5865B)` | 恆亮 |
+| 2 | SAFE → 按鈕 1 | 未修改，11 bytes | 0x87E5865B | `SAFE -> SAFE (Match baseline)` | 恆亮 |
+| 3 | SAFE → 按鈕 2 / 3 | — | — | `ignored in state SAFE (only active in ALARM)` | 不變 |
+| 4 | SAFE → 按鈕 1 | 修改為 13 bytes | 0xD8171308 | `SAFE -> ALARM (Mismatch! Calc=0xD8171308 vs Base=0x87E5865B)` | 閃爍 |
+| 5 | ALARM → 按鈕 2 | — | — | `ALARM -> UNTRUSTED (Alarm muted, keep baseline 0x87E5865B)` | 熄滅 |
+| 6 | UNTRUSTED → 按鈕 1 | 改回 11 bytes | 0x87E5865B | `UNTRUSTED -> SAFE (Match baseline 0x87E5865B)` | 恆亮 |
+| 7 | SAFE → 按鈕 1 | 修改為 12 bytes | 0xE6EBD3F7 | `SAFE -> ALARM (Mismatch! Calc=0xE6EBD3F7 ...)` | 閃爍 |
+| 8 | ALARM → 按鈕 3 | — | — | `ALARM -> SAFE (Updated baseline to 0xE6EBD3F7)` | 恆亮 |
+| 9 | INIT 時按鈕 2 / 3 | — | — | `ignored in state INIT` | 不變 |
+
+- 9 項全部符合 3.6 節 FSM 規格；每次計算 `[CRC32] PL vs PS: MATCH`，`[CRC32-PL] ... DMA=1`（每次驗證一次 DMA 傳輸）。
+- 檔案只有 11~13 bytes：PL 只需 3~4 個 clock，`HwTime` 顯示 0.000 ms（約 0.00008 ms），CalcTime 約 0.02 ms 都是固定開銷，所以 speed-up 0.08~0.11x，與 5.1-2 節小檔案的結論一致。
+- 這次測試同時驗證了 Breakdown 的全部元件：② Samba / ②-a eth（macb）/ ②-b file sys（vfat）、③ USB host、④ crc32pl.ko、⑤ crc32-gpio-ctrl.ko、⑥ CRC32 IP、⑦ USB0、⑧ GEM0、⑨ AXI GPIO。
 
 ---
 
@@ -799,6 +818,8 @@ stateDiagram-v2
 - **小檔案 PL 比較慢**：1KB 的總時間被開 `/dev/crc32pl`、CLEAR、DMA、中斷這些固定成本（約 0.4 ms）主導。實際系統可以小檔案用 PS、大檔案用 PL。
 - **CPU**：冷讀取時兩邊都在等 USB，CPU 都低；暖快取時 PL 的 CPU 仍有 59%~88%，因為 `read()` 與 `write()` 共要複製兩次資料（page cache → 使用者 buffer → DMA buffer）。5.4 節的 `mmap` 可省掉一次複製。
 - **PL 送資料欄位（報告中另列）不是運算時間**：`write()` 把資料放進 DMA buffer 就返回，DMA 和下一段 `read()` 同時進行，所以 50 MB 只有約 110 ms，比 HwTime 還短。早期版本把它當成 CalcTime，算出 7.3x，是高估的。
+
+**重現性**：12-31 再跑一次 `pl_test.sh all 5`（bench_20261224_090225），50 MB 運算加速 3.24x / 3.17x（冷 / 暖）、暖快取 Total 3.60x、冷讀取 Total 1.25x，與上表相差 1% 以內；CRC 全部正確。
 
 **RAM 對照組**（第一次測時隨身碟沒被認到，檔案其實放在 RAM 的 `/mnt/usb`）：50 MB PS 830.9 ms vs PL 262.1 ms（3.17x），TotalTime 997 ms vs 272 ms（3.67x），和上表暖快取一致，可當作「沒有 USB 瓶頸」的上限。
 
@@ -1028,4 +1049,7 @@ app 不直接存取 IP 的實體位址，因為 AXI DMA 需要「實體位址連
 | 量測結果冷讀取 = 暖快取 | 隨身碟沒掛上，`/mnt/usb` 只是 RAM 裡的資料夾 | `pl_test.sh` 加 `need_usb`：沒掛載就停止（`ALLOW_RAM=1` 才允許） |
 | 冷讀取 PL 比 PS 慢很多（0.43x） | `--once both` 先跑 PL，PL 把檔案從 USB 讀進 page cache，PS 接著讀的是記憶體 | 冷讀取改成 PL、PS 分開跑，每次前都 `drop_caches` |
 | 50 MB「CalcTime 加速 7.3x」 | PL 的 `write()` 放進 DMA buffer 就返回，運算和下一段 `read()` 重疊，CalcTime 比硬體時間還短 | 改用 PS CalcTime ÷ PL HwTime（約 3.2x），`write()` 時間另列為「PL 送資料」 |
+| Windows 登入 Samba 出現錯誤 86 / 1326 | ① 重設密碼後舊的 smbd 沒被停掉（init 腳本 `stop` 顯示 `kill: No such process`）；② smbd 剛啟動的幾秒內登入會失敗 | `killall smbd` 後再啟動（`pl_test.sh setup` 已改）；啟動後等約 10 秒再 `net use`，失敗就重試；`cmdkey /add:192.168.50.87 /user:sambauser /pass:1234` 讓檔案總管直接用此帳號 |
+| 檔案不存在後，狀態機一直只用 PS | `compute_file_crc32()` 把「開檔失敗」當成 PL 故障，永久切到 PS | PL 函式開檔失敗回傳 -2，不切換；PL 真的失敗時只有那一次改用 PS |
+| 學校網路拿不到 IP | 學校為固定 IP，未登記的裝置 DHCP 拿不到位址 | 改在家用路由器下測（DHCP 192.168.50.x）；或板子與電腦直連，雙方手動設 192.168.10.x |
 | rootfs 裡沒有 Samba | PetaLinux 2018.3 rootfs 選單沒有 samba，`user-rootfsconfig` 也不會被讀 | `petalinuxbsp.conf` 加 `IMAGE_INSTALL_append = " samba dosfstools"`（`WITH_SAMBA=1`） |
