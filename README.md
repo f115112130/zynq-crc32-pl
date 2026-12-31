@@ -618,6 +618,41 @@ sequenceDiagram
 
 ### 3.5 APIs
 
+#### 3.5.0 Breakdown ↔ API 對應總表
+2.2 節的每一個元件，對上層「提供」什麼 API、對下層「呼叫」什麼 API。上一層呼叫的 API，就是下一層提供的 API，所以整張表從 ① 一路接到硬體暫存器。
+
+| 元件（2.2） | 提供給上層的 API | 呼叫下層的 API | 程式 / 位置 |
+|---|---|---|---|
+| **①-a FSM 互動** | 指令：`crc32-guard-fsm-pl [gpio_dev] [file] [pl\|sw\|both]`、`--once <file> [pl\|sw\|both]` | ⑤ `read(/dev/crc32_gpio)`、`write(/dev/crc32_gpio, "0\|1\|2")`；①-b `pl_crc32` 流程（④ `/dev/crc32pl`）；②-b `open` / `flock` / `read` | `sw/linux/app/crc32-guard-fsm-pl.c` |
+| **①-b CRC32 對照組** | `uint32_t sw_crc32(buf, len)`、`sw_crc32_update(crc, buf, len)`、`int pl_crc32_buf(buf, len, &crc)`、`int pl_crc32_file(path, &crc)`；指令 `crc32bench -t / -g / -f / -n`、`pl_test.sh net\|setup\|drivers\|gen\|bench\|report\|fsm\|all` | ④ `open` / `write` / `ioctl(CLEAR / GET)`；②-b 檔案 I/O | `sw/linux/app/pl_crc32.h`、`crc32bench.c`、`pl_test.sh` |
+| **② Samba** | 網路檔案分享：SMB2 / SMB3，`\\<IP>\usb_share`（帳號 `sambauser`） | ②-a TCP socket（port 445）；②-b `open` / `read` / `write` 在 `/mnt/usb` | `smbd`，設定 `/etc/samba/smb.conf` |
+| **②-a eth driver** | Linux 網路介面 `eth0`（socket API、`ifconfig` / `udhcpc`） | ⑧ GEM 暫存器、DMA descriptor、GIC 54 中斷 | kernel `macb` |
+| **②-b file sys** | POSIX 檔案 API：`open` / `read` / `write` / `flock` / `close`；`mount -t vfat` | ③ block device `/dev/sda1`（`submit_bio`） | kernel VFS + vfat、page cache |
+| **③ USB host driver** | block device `/dev/sda`、`/dev/sda1` | ⑦ EHCI 暫存器（0xE000_2000）、ULPI PHY、GIC 53 中斷 | kernel `ci_hdrc` + `usb-storage`；device tree `usb-host.dtsi` |
+| **④ CRC32 driver** | `/dev/crc32pl`：`open` / `write(buf, len)` / `ioctl(CRC32PL_IOC_CLEAR)` / `ioctl(CRC32PL_IOC_GET, &struct crc32pl_result)` / `read()`（文字）；module 參數 `chunk_kb` | ⑥ `iowrite32` / `ioread32` CRC32 IP 暫存器與 DMA 暫存器；`dma_alloc_coherent`；`request_irq`（GIC 62）；`wait_event` | `sw/linux/driver/crc32_pl.c`、`crc32_pl_ioctl.h` |
+| **⑤ LED + SW GPIO driver** | `/dev/crc32_gpio`：`read()` 阻塞到有按鈕，回傳 `"btn=N count=M"`；`write("0" 熄滅 / "1" 恆亮 / "2" 閃爍)` | ⑨ AXI GPIO 暫存器（`GPIO_DATA` 0x00、`GPIO_TRI` 0x04、`GIER` 0x11C、`IP_ISR` 0x120、`IP_IER` 0x128）；GIC 61 中斷；kernel timer（閃爍） | `sw/linux/ps_shared/crc32-gpio-ctrl.c` |
+| **⑥ CRC32 soft IP** | AXI4-Lite 暫存器：`CTRL` 0x00、`STATUS` 0x04、`CRC_RESULT` 0x08、`BYTE_CNT` 0x0C、`BEAT_CNT` 0x10、`CYCLE_CNT` 0x14、`ID` 0x18；AXI DMA：`DMACR` 0x00、`DMASR` 0x04、`SA` 0x18、`LENGTH` 0x28；`irq` | 硬體：AXI4-Stream（`tdata` / `tkeep` / `tlast` / `tvalid` / `tready`）、DMA 經 HP0 讀 DDR | `hw/rtl/crc32_axis_top.v`、`crc32_core.v`；0x43C0_0000、0x4040_0000 |
+| **⑦ USB host（hard IP）** | EHCI 暫存器組（0xE000_2000）、GIC 53 | ULPI → USB3320 PHY → 隨身碟 | PS7 USB0，MIO 28..39 |
+| **⑧ Ethernet（hard IP）** | GEM 暫存器組（0xE000_B000）、GIC 54 | RGMII → 88E1510 PHY → 網路線 | PS7 GEM0，MIO 16..27、MDIO 52..53 |
+| **⑨ LED + SW GPIO（AXI）** | AXI GPIO 暫存器（按鈕 0x4120_0000、LED 0x4121_0000）、`ip2intc_irpt` | FPGA 腳位：按鈕 N15 / P16 / R18、LED T22 | `axi_gpio_0`、`axi_gpio_1` |
+
+**按下按鈕 1 時，API 怎麼一層一層往下呼叫：**
+```
+⑨ 按鈕腳位變化 → IP_ISR → irq (GIC 61)
+   └→ ⑤ ISR 記下 btn=1 → wake_up → read(/dev/crc32_gpio) 回傳 "btn=1 count=N"
+        └→ ①-a FSM 收到事件 → pl_crc32 流程
+             ├→ ②-b open("/mnt/usb/test.txt") / flock / read()  → ③ /dev/sda1 → ⑦ EHCI → 隨身碟
+             └→ ④ open("/dev/crc32pl") → ioctl(CLEAR)          → ⑥ CTRL.CLEAR = 1
+                  → write(buf, n)                               → copy 到 DMA buf → ⑥ DMA SA / LENGTH
+                  → ioctl(GET)  ← wait_event ← irq (GIC 62)     ← ⑥ TLAST → STATUS.DONE
+                  ← struct crc32pl_result { crc = CRC_RESULT, hw_cycles = CYCLE_CNT, ... }
+        └→ ①-a 比較基準值 → 狀態轉換 → write(/dev/crc32_gpio, "2")
+   └→ ⑤ timer 切換 → ⑨ GPIO_DATA（LED 閃爍）
+```
+（Windows 經 ② Samba → ②-a eth0 → ⑧ GEM 寫入 `/mnt/usb/test.txt` 是另一條獨立的路徑，最後也落在 ②-b → ③ → ⑦。）
+
+各 API 的詳細 inputs / outputs / parameters / method / use case 見 2.3 節與下面各小節。
+
 #### `int pl_crc32_file(const char *path, uint32_t *crc)`（給 PS 狀態機）
 | 項目 | 內容 |
 |---|---|
