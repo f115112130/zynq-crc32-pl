@@ -85,6 +85,25 @@ AXI DMA 只用到 MM2S 的 `DMACR (0x00)`、`DMASR (0x04)`、`SA (0x18)`、`LENG
 - driver 同一時間只允許一個程式開啟 `/dev/crc32pl`（其他回傳 `EBUSY`）。
 - CYCLE_CNT 為 32 bit，在 100 MHz 下約 42 秒溢位（50 MB 只需約 0.13 秒，足夠）。
 
+### 1.7 效能需求與驗收計畫
+每一項都有「驗收標準」與「怎麼驗」，結果對應第 4、5 章的實測。
+
+| # | 類別 | 驗收項目 | 驗收標準 | 驗證方法 | 結果 |
+|---|---|---|---|---|---|
+| A1 | 功能 | CRC32 正確性 | `"123456789"` = 0xCBF43926；1KB / 1MB / 50MB 與期待值、PS 結果 100% 相同 | RTL 模擬比對 zlib；`crc32bench -t`；`pl_test.sh bench` | ✅ 模擬 19/19；實機 90 次計算全對（4.1、5.1-2） |
+| A2 | 功能 | 任意長度 | 長度不是 4 的倍數也正確 | 模擬 1/2/3/5/7 bytes、每段 333 bytes；實機 11~13 bytes 檔案 | ✅（4.1、4.5） |
+| A3 | 功能 | 狀態機 | INIT / SAFE / ALARM / UNTRUSTED 所有轉換與按鈕忽略規則符合 3.6 節 | `pl_test.sh fsm`，Windows 經 Samba 改檔 | ✅ 9/9（4.5） |
+| A4 | 介面 | Linux driver | `write` / `ioctl` / `read`、`cat` 都能使用；中斷計數正確 | `cat file > /dev/crc32pl; cat /dev/crc32pl`；`/proc/interrupts` | ✅（4.3） |
+| A5 | 介面 | 系統整合 | Windows 經 Samba 讀寫 USB 隨身碟 | `net use \\IP\usb_share` | ✅（4.3、9.1） |
+| P1 | 效能 | 硬體吞吐量 | 達到理論 4 B/clock（50 MHz = 200 MB/s） | CYCLE_CNT；50 MB 純硬體時間 | ✅ 262.144 ms = 理論值（5.1） |
+| P2 | 效能 | 運算加速 | 大檔案（≥ 1 MB）PL 運算比 PS 快 ≥ 2 倍 | PS CalcTime ÷ PL HwTime | ✅ 3.2 倍（5.1-2） |
+| P3 | 效能 | CPU 釋放 | 大檔案 PL 版 CPU 佔用率低於 PS 版 | `CLOCK_PROCESS_CPUTIME_ID` | ✅ 50 MB 冷讀取 40% → 17%（5.1-2、5.6） |
+| C1 | 限制 | 面積 | 整個設計 < 10% LUT、不用 DSP | `report_utilization` | ✅ 3.83% LUT、CRC IP 0.48%（5.2） |
+| C2 | 限制 | 時序 | 50 MHz 下 WNS ≥ 0、無失敗路徑 | `report_timing_summary` | ✅ WNS +11.081 ns（5.3-2） |
+| C3 | 限制 | 功耗 | 加入 PL 後總功耗增加 < 5% | `report_power` | ✅ +0.4%（5.3） |
+
+**未達成 / 已知限制**：1 KB 以下的小檔案 PL 比 PS 慢（固定開銷約 0.4 ms，估計約 40 KB 以上 PL 才划算，5.1-2）；冷讀取時瓶頸在 USB 2.0（約 25 MB/s），總時間只快 1.25 倍。
+
 ---
 
 ## 2. Analysis（Breakdown）
