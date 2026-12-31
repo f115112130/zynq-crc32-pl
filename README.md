@@ -697,6 +697,47 @@ stateDiagram-v2
 
 基準值存在 `/var/lib/crc32_guard/baseline.crc32`，程式重新啟動時讀回。
 
+### 3.7 AOV 網路（Activity On Vertex）：一次驗證的活動與先後順序
+FSM（3.6 節）描述「系統處在哪個狀態、按鈕造成什麼轉換」；AOV 描述「按下按鈕 1 之後，要做哪些**活動**、誰必須先做完、哪些可以**同時**做」。節點 = 活動，箭頭 = 先後關係（前一個做完，後一個才能開始）。以 3 MB 檔案（driver 每段 1 MB，共 3 段）為例：
+
+```mermaid
+flowchart LR
+  B["A1 按鈕中斷<br/>PL GPIO → GIC"] --> E["A2 FSM 收到事件<br/>app"]
+  E --> O["A3 開檔、開 /dev/crc32pl<br/>PS"]
+  O --> CL["A4 CLEAR<br/>ioctl → IP"]
+  O --> R1["R1 讀第 1 段<br/>USB → 記憶體"]
+  R1 --> C1["C1 複製到 DMA buf A<br/>PS"]
+  CL --> D1
+  C1 --> D1["D1 DMA + CRC 第 1 段<br/>PL"]
+  C1 --> R2["R2 讀第 2 段"]
+  R2 --> C2["C2 複製到 DMA buf B"]
+  C2 --> D2["D2 DMA + CRC 第 2 段"]
+  D1 --> D2
+  C2 --> R3["R3 讀第 3 段"]
+  D1 --> C3
+  R3 --> C3["C3 複製到 DMA buf A<br/>（等 D1 用完 A）"]
+  C3 --> D3["D3 DMA + CRC 第 3 段"]
+  D2 --> D3
+  D3 --> G["A5 GET：等中斷、讀 CRC_RESULT"]
+  G --> CMP["A6 與基準值比較<br/>app"]
+  CMP --> T["A7 狀態轉換<br/>FSM"]
+  T --> L["A8 寫 LED 模式<br/>PL GPIO"]
+```
+
+| 活動 | 誰做 | 前置活動 | 1 MB 一段的時間（實測推算） |
+|---|---|---|---|
+| A1~A4 | PL GPIO、app、driver | — | 合計約 0.1~0.4 ms（固定開銷） |
+| R*i* 讀第 *i* 段 | PS（USB / 檔案系統） | C*i−1*（同一個使用者 buffer） | 冷讀取 ≈ 40 ms（USB 約 25 MB/s）；暖快取 ≈ 2.9 ms（由 50 MB 的 PS TotalTime − CalcTime 推算） |
+| C*i* 複製到 DMA buffer | PS（driver `copy_from_user`） | R*i*，且 D*i−2* 已把同一塊 buffer 用完（ping-pong 只有 A、B 兩塊） | ≈ 1.6 ms（1 MB 檔案的「PL 送資料」6.84 ms − DMA 5.24 ms） |
+| D*i* DMA + CRC | PL（axi_dma_0 + crc32_axis_0） | C*i*，且 D*i−1* 做完（IP 依序累積 CRC） | **5.243 ms**（262,144 clock ÷ 50 MHz） |
+| A5 GET | driver | 最後一段 D | 等中斷 |
+| A6~A8 | app、PL GPIO | A5 | < 0.1 ms |
+
+**關鍵路徑（critical path）分析**：AOV 圖中，**D*i* 和 R*i+1*、C*i+1* 可以同時進行**（PL 在算第 *i* 段時，PS 已經在讀下一段）。所以總時間 ≈ 段數 × max(讀 + 複製, DMA)：
+- **暖快取**：讀 + 複製 ≈ 2.9 + 1.6 = 4.5 ms < DMA 5.24 ms，關鍵路徑落在 **D（PL 運算）**，PL 一直有資料可算 → 50 MB 實測 271 ms ≈ 50 × 5.24 ms + 固定開銷，接近純硬體 262 ms（5.1-2 節）。
+- **冷讀取**：讀 USB ≈ 40 ms ≫ DMA 5.24 ms，關鍵路徑落在 **R（USB 讀取）** → 50 MB 實測 2279 ms，大約是 50 × (40 + 1.6) ms；PL 大部分時間在等資料。要再加速，要改善的是 USB / 檔案系統，而不是 CRC IP。
+- PS 版沒有這種重疊：讀完一段才能算下一段，所以總時間 = 讀 + 算，冷讀取 50 MB 為 2846 ms。
+
 ---
 
 ## 4. Verification
