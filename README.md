@@ -743,7 +743,7 @@ stateDiagram-v2
 - 狀態轉換顯示原本的狀態（例如 `UNTRUSTED -> SAFE`），PS 版會顯示成 `SAFE -> SAFE`。
 
 ### 4.5 完整系統實測：Windows → Samba → USB → PL 狀態機（2026-12-31）
-板子 `192.168.50.87`，Windows（F223-PC33，192.168.50.112）以 `sambauser` 登入 `\\192.168.50.87\usb_share`，在隨身碟上編輯 `test.txt`；板子執行 `pl_test.sh fsm /mnt/usb/test.txt`（`crc32-guard-fsm-pl ... both`），每次按鈕 1 都由 PL 計算、PS 比對。log：`/mnt/usb/pl_logs/fsm_20261224_092238.log`。
+板子 `192.168.50.87`（之後改 MAC 為 192.168.50.88，見第 9 節），Windows（F223-PC33，192.168.50.112）以 `sambauser` 登入 `\\192.168.50.87\usb_share`，在隨身碟上編輯 `test.txt`；板子執行 `pl_test.sh fsm /mnt/usb/test.txt`（`crc32-guard-fsm-pl ... both`），每次按鈕 1 都由 PL 計算、PS 比對。log：`/mnt/usb/pl_logs/fsm_20261224_092238.log`。
 
 | # | 狀態 → 動作 | 檔案（Windows 經 Samba 編輯） | PL CRC32 | 結果 | LED |
 |---|---|---|---|---|---|
@@ -1082,5 +1082,6 @@ app 不直接存取 IP 的實體位址，因為 AXI DMA 需要「實體位址連
 | 50 MB「CalcTime 加速 7.3x」 | PL 的 `write()` 放進 DMA buffer 就返回，運算和下一段 `read()` 重疊，CalcTime 比硬體時間還短 | 改用 PS CalcTime ÷ PL HwTime（約 3.2x），`write()` 時間另列為「PL 送資料」 |
 | Windows 11 登入 Samba 時好時壞（錯誤 86 / 1326，開檔時跳密碼視窗） | 原 smb.conf 用 `map to guest = Bad User`：Windows 11 常先拿本機帳號試，被當成訪客，而 Win11 封鎖訪客；另外重設密碼後舊的 smbd 沒被停掉（init 腳本 `stop` 顯示 `kill: No such process`） | smb.conf 改為 `map to guest = Never`、`server min protocol = SMB2`、`server signing = auto`、`netbios name = CRC32PL`、關閉印表機；`killall smbd` 後再啟動並等 5 秒（`pl_test.sh setup` 已改）。改完後連續多次 `net use` / `net use /delete` 全部成功。log 中的 `Failed to fetch domain sid for WORKGROUP` 為單機模式的正常訊息，與此無關 |
 | 檔案不存在後，狀態機一直只用 PS | `compute_file_crc32()` 把「開檔失敗」當成 PL 故障，永久切到 PS | PL 函式開檔失敗回傳 -2，不切換；PL 真的失敗時只有那一次改用 PS |
+| Samba 登入時好時壞，log 出現別台電腦（F223-PC12）的登入 | **實驗室多塊板子 MAC 相同**：PetaLinux 預設 MAC 都是 `00:0a:35:00:1e:53`（開機訊息 `IPv6 duplicate address ... detected!`），路由器發給它們同一個 IP（192.168.50.87），Windows 的連線有時送到別人的板子 | 換成自訂 MAC：`ifconfig eth0 hw ether 02:12:34:56:78:9a` 後 `udhcpc`，拿到新 IP 192.168.50.88，之後登入穩定成功。`pl_test.sh net`（setup / all 會先執行）自動處理，可用 `BOARD_MAC=02:xx:...` 指定 |
 | 學校網路拿不到 IP | 學校為固定 IP，未登記的裝置 DHCP 拿不到位址 | 改在家用路由器下測（DHCP 192.168.50.x）；或板子與電腦直連，雙方手動設 192.168.10.x |
 | rootfs 裡沒有 Samba | PetaLinux 2018.3 rootfs 選單沒有 samba，`user-rootfsconfig` 也不會被讀 | `petalinuxbsp.conf` 加 `IMAGE_INSTALL_append = " samba dosfstools"`（`WITH_SAMBA=1`） |

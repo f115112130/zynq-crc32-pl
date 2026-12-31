@@ -2,7 +2,8 @@
 # =============================================================================
 # pl_test.sh -- PL 版 CRC32 系統的板端測試腳本（對應 PS 組員的 PS_Test 流程）
 #
-#   pl_test.sh setup          第一階段：掛載 USB 到 /mnt/usb、設定並啟動 Samba
+#   pl_test.sh net            設定不重複的 MAC（BOARD_MAC，預設 02:12:34:56:78:9a）並 DHCP
+#   pl_test.sh setup          第一階段：net + 掛載 USB 到 /mnt/usb、設定並啟動 Samba
 #   pl_test.sh drivers        載入 crc32-gpio-ctrl.ko / crc32pl.ko，硬體自我測試
 #   pl_test.sh gen            在 /mnt/usb 產生 test_1KB.txt / test_1MB.txt / test_50MB.txt
 #   pl_test.sh bench [N]      1KB / 1MB / 50MB × 冷讀取 / 暖快取 × N 次（預設 5），PS 與 PL 都量
@@ -35,6 +36,23 @@ need_usb() {
     [ "${ALLOW_RAM:-0}" = "1" ] && { warn "$USB_DIR 沒有掛載隨身碟，ALLOW_RAM=1：用 RAM 測"; return 0; }
     fail "$USB_DIR 沒有掛載隨身碟（先 pl_test.sh setup；只想用 RAM 測就加 ALLOW_RAM=1）"
     return 1
+}
+
+# ----------------------------------------------------------------------------- net
+# PetaLinux 預設每塊板子的 MAC 都是 00:0a:35:00:1e:53 → 同一個網路上好幾塊板子會拿到同一個 IP
+BOARD_MAC=${BOARD_MAC:-02:12:34:56:78:9a}
+do_net() {
+    say "0. 網路（MAC $BOARD_MAC）"
+    cur=$(cat /sys/class/net/eth0/address 2>/dev/null)
+    if [ "$cur" != "$BOARD_MAC" ]; then
+        ifconfig eth0 down
+        ifconfig eth0 hw ether "$BOARD_MAC"
+        ifconfig eth0 up
+        ok "MAC $cur -> $BOARD_MAC"
+        sleep 3                                   # 等 link up
+    fi
+    udhcpc -i eth0 -n -q -t 10 >/dev/null 2>&1 && ok "DHCP 完成" || warn "DHCP 沒拿到 IP（直連電腦時改用 ifconfig eth0 192.168.10.2 up）"
+    ifconfig eth0 | grep -E "HWaddr|inet addr"
 }
 
 # ----------------------------------------------------------------------------- setup
@@ -263,13 +281,14 @@ do_fsm() {
 
 # ----------------------------------------------------------------------------- main
 case "$1" in
-    setup)   do_setup ;;
+    net)     do_net ;;
+    setup)   do_net; do_setup ;;
     drivers) do_drivers ;;
     gen)     do_gen ;;
     bench)   do_bench "$2" ;;
     report)  do_report "$2" ;;
     fsm)     do_fsm "$2" ;;
-    all)     do_setup || [ "${ALLOW_RAM:-0}" = "1" ] || { fail "USB 沒掛上，停止"; exit 1; }
+    all)     do_net; do_setup || [ "${ALLOW_RAM:-0}" = "1" ] || { fail "USB 沒掛上，停止"; exit 1; }
              do_drivers; do_gen || exit 1; do_bench "$2" ;;
     *) sed -n '3,15p' "$0"; exit 1 ;;
 esac
