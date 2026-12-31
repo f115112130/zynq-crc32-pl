@@ -1080,8 +1080,58 @@ app 不直接存取 IP 的實體位址，因為 AXI DMA 需要「實體位址連
 | 量測結果冷讀取 = 暖快取 | 隨身碟沒掛上，`/mnt/usb` 只是 RAM 裡的資料夾 | `pl_test.sh` 加 `need_usb`：沒掛載就停止（`ALLOW_RAM=1` 才允許） |
 | 冷讀取 PL 比 PS 慢很多（0.43x） | `--once both` 先跑 PL，PL 把檔案從 USB 讀進 page cache，PS 接著讀的是記憶體 | 冷讀取改成 PL、PS 分開跑，每次前都 `drop_caches` |
 | 50 MB「CalcTime 加速 7.3x」 | PL 的 `write()` 放進 DMA buffer 就返回，運算和下一段 `read()` 重疊，CalcTime 比硬體時間還短 | 改用 PS CalcTime ÷ PL HwTime（約 3.2x），`write()` 時間另列為「PL 送資料」 |
-| Windows 11 登入 Samba 時好時壞（錯誤 86 / 1326，開檔時跳密碼視窗） | 原 smb.conf 用 `map to guest = Bad User`：Windows 11 常先拿本機帳號試，被當成訪客，而 Win11 封鎖訪客；另外重設密碼後舊的 smbd 沒被停掉（init 腳本 `stop` 顯示 `kill: No such process`） | smb.conf 改為 `map to guest = Never`、`server min protocol = SMB2`、`server signing = auto`、`netbios name = CRC32PL`、關閉印表機；`killall smbd` 後再啟動並等 5 秒（`pl_test.sh setup` 已改）。改完後連續多次 `net use` / `net use /delete` 全部成功。log 中的 `Failed to fetch domain sid for WORKGROUP` 為單機模式的正常訊息，與此無關 |
+| Windows 11 登入 Samba 時好時壞（錯誤 86 / 1326，開檔時跳密碼視窗） | 原 smb.conf 用 `map to guest = Bad User`：Windows 11 常先拿本機帳號試，被當成訪客，而 Win11 封鎖訪客；另外重設密碼後舊的 smbd 沒被停掉（init 腳本 `stop` 顯示 `kill: No such process`） | smb.conf 改為 `map to guest = Never`、`server min protocol = SMB2`、`server signing = auto`、`netbios name = CRC32PL`、關閉印表機；`killall smbd` 後再啟動並等 5 秒（`pl_test.sh setup` 已改）。這些讓設定較適合 Win11，但**時好時壞的根本原因是 MAC 重複**，見下一列與 9.1 節。log 中的 `Failed to fetch domain sid for WORKGROUP` 為單機模式的正常訊息，與此無關 |
 | 檔案不存在後，狀態機一直只用 PS | `compute_file_crc32()` 把「開檔失敗」當成 PL 故障，永久切到 PS | PL 函式開檔失敗回傳 -2，不切換；PL 真的失敗時只有那一次改用 PS |
 | Samba 登入時好時壞，log 出現別台電腦（F223-PC12）的登入 | **實驗室多塊板子 MAC 相同**：PetaLinux 預設 MAC 都是 `00:0a:35:00:1e:53`（開機訊息 `IPv6 duplicate address ... detected!`），路由器發給它們同一個 IP（192.168.50.87），Windows 的連線有時送到別人的板子 | 換成自訂 MAC：`ifconfig eth0 hw ether 02:12:34:56:78:9a` 後 `udhcpc`，拿到新 IP 192.168.50.88，之後登入穩定成功。`pl_test.sh net`（setup / all 會先執行）自動處理，可用 `BOARD_MAC=02:xx:...` 指定 |
 | 學校網路拿不到 IP | 學校為固定 IP，未登記的裝置 DHCP 拿不到位址 | 改在家用路由器下測（DHCP 192.168.50.x）；或板子與電腦直連，雙方手動設 192.168.10.x |
 | rootfs 裡沒有 Samba | PetaLinux 2018.3 rootfs 選單沒有 samba，`user-rootfsconfig` 也不會被讀 | `petalinuxbsp.conf` 加 `IMAGE_INSTALL_append = " samba dosfstools"`（`WITH_SAMBA=1`） |
+
+### 9.1 案例：Samba 登入時好時壞 → 實驗室多塊板子 MAC 位址相同（2026-12-31）
+
+**現象**
+- Windows 11 用 `net use \\192.168.50.87\usb_share /user:sambauser 1234` 連板子，同一組帳號密碼有時「命令已經成功完成」，有時「系統錯誤 86：指定的網路密碼錯誤」或「1326：使用者名稱或密碼不正確」，大約 4 次成功 1 次。
+- 連上之後，用檔案總管開檔也會突然跳出密碼視窗。
+
+**排查過程**
+
+| 步驟 | 做法 | 結果 | 結論 |
+|---|---|---|---|
+| 1 | 板子上 `pdbedit -L`、`id sambauser` | 帳號存在 | 不是帳號不存在 |
+| 2 | 重設密碼 `smbpasswd -a`、重啟 smbd | 仍然時好時壞 | 不是密碼設錯 |
+| 3 | 改 smb.conf（`map to guest = Never`、SMB2、signing） | 仍然時好時壞 | 不是設定問題 |
+| 4 | 前景除錯：`smbd -F -S -d 3 > /tmp/smb.log 2>&1 &` | 成功那次：`Got user=[sambauser] domain=[] workstation=[F223-PC33] ... succeeded` | 板子本身能正常驗證 |
+| 5 | 同一個 log 中出現 **不是自己的電腦** | `Got user=[sambauser] domain=[F223-PC12] workstation=[F223-PC12]` → `NTLMv2 password check failed` → `NT_STATUS_WRONG_PASSWORD` | 有別台電腦在連「我的」板子 |
+| 6 | 自己的電腦 `net use` 失敗時，看板子 log | `grep -c "Got user" /tmp/smb.log` = **0**，完全沒有紀錄 | 失敗的那次**根本沒送到我的板子**，是別台機器回的「密碼錯誤」 |
+| 7 | 回頭看開機訊息 | `IPv6: eth0: IPv6 duplicate address fe80::20a:35ff:fe00:1e53 detected!` | 網路上有另一台裝置使用**同一個 MAC** |
+
+**根本原因**
+- PetaLinux 2018.3 預設每塊 Zynq 板的 Ethernet MAC 都是 **`00:0a:35:00:1e:53`**（Xilinx 預設值）。
+- 實驗室有多塊板子接在同一台路由器，路由器依 MAC 發 IP，所以它們都拿到 **192.168.50.87**。
+- Windows 連 192.168.50.87 時，封包有時送到我的板子（成功），有時送到同學的板子（那台沒有 `sambauser` 或密碼不同 → 86 / 1326）；同學的電腦（F223-PC12）也會連到我的板子。
+
+```
+               ┌──────────── 路由器 192.168.50.1 ────────────┐
+               │  依 MAC 發 IP：00:0a:35:00:1e:53 → .87       │
+   F223-PC33 ──┤                                              ├── 我的板子    MAC 00:0a:35:00:1e:53 → .87
+   F223-PC12 ──┤                                              ├── 同學的板子  MAC 00:0a:35:00:1e:53 → .87
+               └──────────────────────────────────────────────┘
+               兩塊板子同一個 IP，連線隨機送到其中一塊
+```
+
+**解決方式**
+```sh
+ifconfig eth0 down
+ifconfig eth0 hw ether 02:12:34:56:78:9a     # 02: 開頭 = 自訂（locally administered）位址，不會和廠商網卡衝突
+ifconfig eth0 up
+udhcpc -i eth0                               # 拿到新 IP：192.168.50.88
+```
+- 之後 Windows 改連 `\\192.168.50.88\usb_share`，板子 log 只剩自己的電腦：`Got user=[sambauser] domain=[] workstation=[F223-PC33]` → `succeeded`。
+- 已寫進 `pl_test.sh net`，`pl_test.sh setup` / `all` 會先執行；多塊板子用 `BOARD_MAC=02:12:34:56:78:01 pl_test.sh setup` 各自指定不同 MAC。
+- 用腳本在開機後修改，而不是改 device tree：U-Boot 開機時會用自己的 `ethaddr`（預設同一個值）覆蓋 device tree 的 `local-mac-address`。要永久修改，可在 `petalinux-config` → Subsystem AUTO Hardware Settings → Ethernet Settings 設定 MAC，重新 build。
+
+**學到的事**
+- 「同樣的輸入時好時壞」常常不是程式或設定的問題，而是**請求送到了不同的地方**。
+- 判斷方法：在伺服器端開除錯 log，比對「客戶端失敗的那一次」伺服器有沒有收到。沒收到 → 問題在網路路徑（IP / MAC 衝突、路由），不在伺服器。
+- 開機訊息的 `duplicate address detected` 就是 MAC / IP 衝突的直接證據，不能忽略。
+- 實驗室多人使用同一套 PetaLinux 專案時，每塊板子都要設定不同的 MAC。
+
