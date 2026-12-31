@@ -188,6 +188,17 @@ flowchart LR
 | method | ① 以 "123456789" 自我測試 PL（須為 0xCBF43926，否則改用 `sw`）② 讀回基準值 → 有則 SAFE、無則 INIT ③ 阻塞等待按鈕 ④ 按鈕 1：計算 CRC → INIT 時存為基準 → 否則比對：相同 SAFE、不同 ALARM ⑤ 按鈕 2（僅 ALARM）：→ UNTRUSTED，保留舊基準 ⑥ 按鈕 3（僅 ALARM）：目前 CRC 存為新基準 → SAFE ⑦ 寫 LED 模式，回到 ③ |
 | use case | `crc32-guard-fsm-pl /dev/crc32_gpio /mnt/usb/test.txt both` → PC B 經 Samba 改檔 → 按鈕 1 → `SAFE -> ALARM (Mismatch!)`，LED 閃爍 |
 
+API：
+
+| 操作 | inputs | outputs |
+|---|---|---|
+| `crc32-guard-fsm-pl [gpio_dev] [file] [pl\|sw\|both]` | gpio 裝置、監控檔案、計算引擎（預設 `pl`） | 常駐執行；按鈕事件觸發驗證、印出 `[EVENT]` / `[CRC32-PL]` / `[FSM]` |
+| `crc32-guard-fsm-pl --once <file> [pl\|sw\|both]` | 檔案、計算引擎 | 算一次就結束：`[CRC32-PL] ... CalcTime HwTime DMA TotalTime CPU CRC`（量測用） |
+| 按鈕 1 | 檔案內容 | INIT → SAFE（建立基準）；SAFE / UNTRUSTED / ALARM → 相同則 SAFE、不同則 ALARM |
+| 按鈕 2 | —（僅 ALARM 有效） | ALARM → UNTRUSTED，保留舊基準，LED 熄滅 |
+| 按鈕 3 | —（僅 ALARM 有效） | ALARM → SAFE，上次算出的 CRC 成為新基準 |
+| 基準值檔 | `/var/lib/crc32_guard/baseline.crc32` | 開機讀回 → 有則 SAFE、無則 INIT |
+
 #### ①-b app：CRC32 對照組 — `sw_crc32()`、`crc32bench`、`pl_test.sh`
 | 項目 | 內容 |
 |---|---|
@@ -213,9 +224,19 @@ API：
 | 種類 | user-space 服務（samba 4.6.7，PetaLinux rootfs 套件） |
 | inputs | 電腦 A / B 的 SMB 連線（TCP 445 / 139，經 eth0）；設定檔 `/etc/samba/smb.conf`；帳號資料（`smbpasswd`） |
 | outputs | 對 `/mnt/usb` 的檔案讀寫（經 file sys） |
-| parameters | `[usb_share]`：`path = /mnt/usb`、`writable = yes`、`valid users = sambauser`、`create mask = 0666`、`directory mask = 0777`；`[global]`：`security = user`、`map to guest = Bad User` |
+| parameters | `[usb_share]`：`path = /mnt/usb`、`writable = yes`、`valid users = sambauser`、`create mask = 0666`、`directory mask = 0777`；`[global]`：`security = user`、`map to guest = Never`、`server min protocol = SMB2`、`netbios name = CRC32PL`（改成 Never 的原因見第 9 節） |
 | method | ① 建立 `sambauser` 並 `smbpasswd -a` 設密碼 ② 寫 `smb.conf`、`testparm -s` 檢查 ③ `/etc/init.d/samba start` ④ 電腦連線 `\\<Zynq_IP>\usb_share` 讀寫檔案 |
 | use case | `pl_test.sh setup` → 電腦 A 存入 `test.txt`、電腦 B 修改 → 板端 `cat /mnt/usb/test.txt` 看到修改內容 |
+
+API：
+
+| 操作 | inputs | outputs |
+|---|---|---|
+| `/etc/init.d/samba start` / `smbd -D -s /etc/samba/smb.conf` | `smb.conf` | smbd 開始監聽 TCP 445 |
+| `smbpasswd -s -a sambauser`、`smbpasswd -e sambauser` | 帳號、密碼（`1234`） | 建立 / 啟用 Samba 帳號 |
+| `testparm -s` | `smb.conf` | 語法檢查結果 |
+| Windows `net use \\<IP>\usb_share /user:sambauser 1234` | IP、帳號、密碼 | 「命令已經成功完成」或錯誤 86 / 1326 |
+| 檔案總管 `\\<IP>\usb_share` | — | 瀏覽、新增、修改 `/mnt/usb` 裡的檔案 |
 
 #### ②-a eth driver — Linux `macb`（Cadence GEM）
 | 項目 | 內容 |
@@ -223,9 +244,19 @@ API：
 | 種類 | Linux 內建 driver（built-in），device tree `&gem0 { status = "okay"; phy-mode = "rgmii-id"; }` |
 | inputs | ⑧ GEM0 收到的封包（DMA 到記憶體 + 中斷 GIC 54）；TCP/IP stack 要送出的封包 |
 | outputs | 網路介面 `eth0`（給 Samba、SSH、udhcpc 使用） |
-| parameters | 暫存器 0xE000_B000；phy-mode `rgmii-id`；MAC 位址（未指定時每次開機隨機）；IP 由 `udhcpc -i eth0` 取得 |
+| parameters | 暫存器 0xE000_B000；phy-mode `rgmii-id`；MAC 位址（PetaLinux 預設 `00:0a:35:00:1e:53`，多塊板子會重複 → 改為 `02:12:34:56:78:9a`，見 9.1）；IP 由 `udhcpc -i eth0` 取得 |
 | method | probe → 透過 MDIO 找到 PHY → 建立 eth0 → 收送封包以 DMA descriptor + 中斷完成 |
 | use case | `udhcpc -i eth0` → `ifconfig eth0` 出現 `inet addr` 與 `RUNNING` → 電腦連 `\\IP\usb_share` |
+
+API：
+
+| 操作 | inputs | outputs |
+|---|---|---|
+| `ifconfig eth0 hw ether 02:12:34:56:78:9a` | MAC 位址 | 改用不重複的 MAC（見 9.1） |
+| `udhcpc -i eth0` | — | `Lease of 192.168.50.x obtained` |
+| `ifconfig eth0 192.168.10.2 netmask 255.255.255.0 up` | 靜態 IP | 與電腦直連時使用 |
+| `ifconfig eth0`、`cat /sys/class/net/eth0/carrier` | — | IP、MAC、`RUNNING`、連線狀態（1 = 接通） |
+| socket API（`socket` / `bind` / `send` / `recv`） | 封包資料 | 經 ⑧ GEM0 收送 |
 
 #### ②-b file sys — vfat、`/mnt/usb`、page cache
 | 項目 | 內容 |
@@ -237,15 +268,33 @@ API：
 | method | 掛載 → 檔案讀寫經 page cache → `sync` 寫回 USB；app 讀檔時加 `flock(LOCK_SH)` 避免與 Samba 寫入衝突 |
 | use case | 冷讀取：`sync; echo 3 > /proc/sys/vm/drop_caches` 後讀檔（從 USB 讀）；暖快取：再讀一次（從記憶體讀） |
 
+API：
+
+| 操作 | inputs | outputs |
+|---|---|---|
+| `mount -t vfat -o uid=...,umask=0000 /dev/sda1 /mnt/usb` | 區塊裝置 | 掛載點 `/mnt/usb` |
+| `open(path, O_RDONLY)` / `read(fd, buf, n)` / `close(fd)` | 路徑、緩衝區 | 檔案內容 |
+| `flock(fd, LOCK_SH)` / `flock(fd, LOCK_UN)` | fd | 讀檔期間避免與 Samba 寫入衝突 |
+| `sync; echo 3 > /proc/sys/vm/drop_caches` | — | 清除 page cache（冷讀取量測） |
+
 #### ③ USB host driver — ChipIdea USB host + usb-storage
 | 項目 | 內容 |
 |---|---|
 | 種類 | Linux 內建 driver（built-in）：Zynq USB（ChipIdea `ci_hdrc`）+ EHCI + `usb-storage` + SCSI disk |
 | inputs | ⑦ USB0 控制器的中斷（GIC 53）與資料；插入的 USB 隨身碟 |
 | outputs | 區塊裝置 `/dev/sda`、`/dev/sda1`；開機自動掛載點 `/run/media/sda1` |
-| parameters | 暫存器 0xE000_2000；device tree `&usb0 { dr_mode = "host"; }`；USB 2.0 |
+| parameters | 暫存器 0xE000_2000；device tree `usb-host.dtsi`：`&usb0 { dr_mode = "host"; usb-phy = <&usb_phy0>; }` + `ulpi-phy`（view-port 0x170、drv-vbus）；USB 2.0 |
 | method | 偵測裝置 → 列舉（enumerate）→ usb-storage 當成 SCSI 磁碟 → 產生 `/dev/sda1` |
 | use case | 插入隨身碟 → `dmesg \| tail` 出現 `sda: sda1` → `pl_test.sh setup` 卸載 `/run/media/sda1` 並重新掛載到 `/mnt/usb` |
+
+API：
+
+| 操作 | inputs | outputs |
+|---|---|---|
+| 插入隨身碟 | — | `dmesg`：`usb 1-1.x: new high-speed USB device`、`sda: sda1` |
+| `ls /dev/sd*`、`blkid /dev/sda1` | — | 區塊裝置、檔案系統類型（`TYPE="vfat"`） |
+| 區塊讀寫（`submit_bio`，由 ②-b 呼叫） | 區段位址、資料 | 經 ⑦ USB0 讀寫隨身碟 |
+| 重新 probe：`echo e0002000.usb > /sys/bus/platform/drivers/chipidea-usb2/unbind` 再 `bind` | — | PHY 開機逾時（`-110`）時重新初始化 |
 
 #### ④ CRC32 driver（Linux）— `crc32pl.ko`
 | 項目 | 內容 |
@@ -255,7 +304,7 @@ API：
 | outputs | `/dev/crc32pl`；`struct crc32pl_result { crc, bytes, beats, hw_cycles, transfers, chunk_size, total_bytes }`；`read()` 文字結果 `crc32=0x... bytes=...` |
 | parameters | module 參數 `chunk_kb`（預設 1024 → 2 × 1 MB DMA buffer）；逾時 2000 ms；DMA mask 32-bit |
 | method | probe：檢查 ID = 0x43524333 → reset DMA → 註冊中斷 → 配置 DMA buffer；write：切成 1 MB → `copy_from_user` 到 buffer[cur] → 等上一段中斷 → 寫 DMA `SA`、`LENGTH` 開始傳輸 → 換 buffer；ISR：讀 STATUS → W1C 清中斷 → `complete()`；GET：等最後一段 → 讀 `CRC_RESULT` 等暫存器 |
-| use case | `cat /mnt/usb/test_1MB.txt > /dev/crc32pl; cat /dev/crc32pl` → `crc32=0xE6568D53 bytes=1048576 transfers=1 ...` |
+| use case | `cat /mnt/usb/test_1MB.txt > /dev/crc32pl; cat /dev/crc32pl` → `crc32=0xE6568D53 bytes=1048576 transfers=256 hw_cycles=262146`（實測） |
 
 API：
 
@@ -276,6 +325,16 @@ API：
 | parameters | device tree compatible `crc32,btns-gpio`、`crc32,status-led`；3 顆按鈕（mask 0x07）、`BTN_ACTIVE_LOW = 0`；閃爍週期 HZ/4（約 2 Hz）；AXI GPIO 暫存器 DATA 0x000、TRI 0x004、GIER 0x11C、IPISR 0x120、IPIER 0x128 |
 | method | init：以 compatible 找到兩個 GPIO → 設定方向（按鈕輸入、LED 輸出）→ 清除並開啟中斷；ISR：讀 IPISR → 讀按鈕 → W1C → 記錄按鈕編號與次數 → 喚醒 `read()`；write：`"0"` 熄滅、`"1"` 恆亮、`"2"` 啟動 kernel timer 閃爍 |
 | use case | `insmod crc32-gpio-ctrl.ko` → `cat /dev/crc32_gpio`，按下按鈕 1 → 印出 `btn=1 count=1` |
+
+API：
+
+| 操作 | inputs | outputs |
+|---|---|---|
+| `open("/dev/crc32_gpio", O_RDWR)` | — | fd |
+| `read(fd, buf, n)` | —（阻塞到有按鈕；`O_NONBLOCK` 時回傳 `EAGAIN`） | `"btn=N count=M\n"`（N = 1~3） |
+| `write(fd, "0", 1)` | 模式 0 | LED 熄滅（INIT / UNTRUSTED） |
+| `write(fd, "1", 1)` | 模式 1 | LED 恆亮（SAFE） |
+| `write(fd, "2", 1)` | 模式 2 | LED 閃爍約 2 Hz（ALARM） |
 
 #### ⑥ CRC32（soft IP）— `crc32_axis_0`（+ `axi_dma_0`、`axi_smc`）
 | 項目 | 內容 |
@@ -320,6 +379,14 @@ API：
 | method | 收：PHY → GEM → DMA 寫入記憶體 → 中斷；送：driver 寫 descriptor → GEM 以 DMA 讀出 → PHY |
 | use case | 板子取得 IP 後，電腦以 SMB 連線讀寫 `\\IP\usb_share` |
 
+暫存器 / 訊號（API）：
+
+| 介面 | inputs | outputs |
+|---|---|---|
+| GEM 暫存器 0xE000_B000 | ②-a 寫入的 MAC 位址、descriptor 位址、啟動收送 | 收送狀態 |
+| RGMII（MIO 16..27）、MDIO（MIO 52..53）→ 88E1510 PHY | 網路線訊號 | `macb ... eth0: link up (1000/Full)` |
+| 中斷 GIC 54 | 收到 / 送完封包 | 通知 ②-a |
+
 #### ⑨ LED + SW GPIO（AXI）— `axi_gpio_0`、`axi_gpio_1`（PS 組員）
 | 項目 | 內容 |
 |---|---|
@@ -329,6 +396,16 @@ API：
 | parameters | axi_gpio_0：`C_GPIO_WIDTH = 3`、`C_ALL_INPUTS = 1`、`C_INTERRUPT_PRESENT = 1`、0x4120_0000；axi_gpio_1：`C_GPIO_WIDTH = 1`、`C_ALL_OUTPUTS = 1`、0x4121_0000；LVCMOS33 |
 | method | 按鈕電位改變 → IPISR 置位 → 中斷；寫 DATA 暫存器 → LED 腳位輸出 |
 | use case | 按下按鈕 1 → GIC 61 中斷 → ⑤ 回報 `btn=1`；⑤ 寫 DATA = 1 → LED 亮 |
+
+暫存器（API）：
+
+| Offset | 名稱 | axi_gpio_0（按鈕，0x4120_0000） | axi_gpio_1（LED，0x4121_0000） |
+|---|---|---|---|
+| 0x000 | GPIO_DATA | R：bit[2:0] = 按鈕 3 / 2 / 1 | W：bit0 = LED |
+| 0x004 | GPIO_TRI | 1 = 輸入 | 0 = 輸出 |
+| 0x11C | GIER | bit31 = 1 開啟全域中斷 | — |
+| 0x120 | IP_ISR | R / W1C：bit0 = channel 1 有變化 | — |
+| 0x128 | IP_IER | bit0 = 1 開啟 channel 1 中斷 | — |
 
 ### 2.4 分層架構圖
 由外往內分成 4 層，每層一張圖，下一層只展開上一層的一個方塊。
