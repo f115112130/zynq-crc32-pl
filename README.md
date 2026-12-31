@@ -1017,6 +1017,7 @@ PL 版的 CPU 只做兩件事：把資料 `copy_from_user` 到 DMA buffer、寫�
 
 ## 6. Code
 
+### 6.1 檔案結構
 ```
 crc32-pl/
 ├── hw/
@@ -1029,12 +1030,13 @@ crc32-pl/
 │       └── add_crc32_pl.tcl     # 在 SAMBA_CRC32_PL 的 BD 加入 DMA + CRC IP 並接線
 ├── ip_repo/crc32_axis_1.0/      # （執行 package_ip.tcl 後產生）
 ├── sw/linux/
-│   ├── driver/crc32_pl.c, crc32_pl_ioctl.h
-│   ├── app/crc32-guard-fsm-pl.c # PL 版狀態機（由 PS 版修改）
-│   ├── app/crc32bench.c, pl_crc32.h
-│   ├── app/pl_test.sh           # 板端測試腳本（setup / drivers / gen / bench / report / fsm）
-│   ├── ps_shared/crc32-gpio-ctrl.c  # PS 組員的按鈕 / LED driver（未修改，PS / PL 共用）
-│   └── petalinux/system-user.dtsi, crc32-nodes.dtsi, crc32-gpio-nodes.dtsi
+│   ├── driver/crc32_pl.c, crc32_pl_ioctl.h   # ④ CRC32 driver（kernel module）
+│   ├── app/crc32-guard-fsm-pl.c # ①-a PL 版狀態機（由 PS 版修改）
+│   ├── app/crc32bench.c, pl_crc32.h          # ①-b 量測程式、PS / PL CRC 函式庫
+│   ├── app/pl_test.sh           # 板端測試腳本（net / setup / drivers / gen / bench / report / fsm）
+│   ├── ps_shared/crc32-gpio-ctrl.c  # ⑤ PS 組員的按鈕 / LED driver（未修改，PS / PL 共用）
+│   ├── ps_shared/crc32-guard-fsm.c  # PS 組員原本的狀態機（對照用，未修改）
+│   └── petalinux/system-user.dtsi, crc32-nodes.dtsi, crc32-gpio-nodes.dtsi, usb-host.dtsi
 ├── scripts/add_to_petalinux.sh  # driver + app + device tree 加進 PetaLinux 並 build
 └── docs/
     ├── sim_results.md            # RTL 模擬結果
@@ -1042,6 +1044,184 @@ crc32-pl/
     ├── PL_Test.md / PL_Test.docx # 測試流程與分析邏輯
     └── CRC32_PL_工作紀錄.pdf      # 工作紀錄
 ```
+
+### 6.2 C 程式一覽
+| 檔案 | 行數 | 在哪裡執行 | Breakdown | 作者 | 主要函式 / 內容 |
+|---|---|---|---|---|---|
+| `sw/linux/driver/crc32_pl.c` | 376 | Linux kernel（`crc32pl.ko`） | ④ | 本組 PL | `crc32pl_probe`（對應 DT、`dma_alloc_coherent` 兩塊 buffer、`request_irq`）、`crc32pl_write`（ping-pong 送 DMA）、`crc32pl_start`（寫 DMA `SA` / `LENGTH`）、`crc32pl_isr`（W1C、`complete`）、`crc32pl_wait`、`crc32pl_get`、`crc32pl_ioctl`、`crc32pl_read` |
+| `sw/linux/driver/crc32_pl_ioctl.h` | 66 | kernel / user 共用 | ④ | 本組 PL | `CRC32PL_IOC_CLEAR`、`CRC32PL_IOC_GET`、`struct crc32pl_result` |
+| `sw/linux/app/crc32-guard-fsm-pl.c` | 516 | user space | ①-a | 本組 PL（由 PS 版修改） | `main`（按鈕事件迴圈、FSM）、`compute_file_crc32_pl`、`compute_file_crc32_sw`、`compute_file_crc32`（pl / sw / both）、`cpu_ms_now`、`set_led_mode`、`save_baseline` / `load_baseline`、`--once` 量測模式 |
+| `sw/linux/app/pl_crc32.h` | 115 | user space（header-only） | ①-b | 本組 PL | `sw_crc32_init`、`sw_crc32_update`、`sw_crc32`、`pl_crc32_buf`、`pl_crc32_file` |
+| `sw/linux/app/crc32bench.c` | 176 | user space | ①-b | 本組 PL | `-t` 自我測試、`-g` 產生測試檔（xorshift32）、`-f` FCLK、`-n` 次數；PS / PL 時間、MB/s、CPU% |
+| `sw/linux/ps_shared/crc32-gpio-ctrl.c` | 401 | Linux kernel（`crc32-gpio-ctrl.ko`） | ⑤ | PS 組員 | 按鈕 ISR（讀 `IP_ISR`、W1C、`wake_up`）、`c32_gpio_read`（`"btn=N count=M"`）、`c32_gpio_write`（LED 0 / 1 / 2）、`blink_timer_fn` |
+| `sw/linux/ps_shared/crc32-guard-fsm.c` | 318 | user space | ①-a（PS 版） | PS 組員 | `compute_file_crc32_timed`（查表法 + 計時）、FSM；PL 版以此為基礎 |
+
+共約 2,000 行 C；另有 Verilog（`hw/rtl`）、Tcl（`hw/vivado`）、shell（`pl_test.sh`、`add_to_petalinux.sh`）。
+
+### 6.3 重點程式碼
+
+#### ① PS 查表法（`pl_crc32.h`，①-b 對照組）
+256 格表，一次處理 1 byte；與 PS 組員 `compute_crc32()` 相同。
+```c
+static uint32_t sw_crc32_table[256];
+
+static inline void sw_crc32_init(void)
+{
+	for (uint32_t i = 0; i < 256; i++) {
+		uint32_t c = i;
+		for (int k = 0; k < 8; k++)
+			c = (c & 1) ? (c >> 1) ^ 0xEDB88320u : (c >> 1);
+		sw_crc32_table[i] = c;
+	}
+}
+
+static inline uint32_t sw_crc32_update(uint32_t crc, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	if (!sw_crc32_table[1])
+		sw_crc32_init();
+	while (len--)
+		crc = sw_crc32_table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
+	return crc;            /* 結果 = crc ^ 0xFFFFFFFF */
+}
+```
+
+#### ② app 把檔案交給 PL（`crc32-guard-fsm-pl.c`，①-a → ④）
+```c
+int crc_fd = open("/dev/crc32pl", O_RDWR);
+ioctl(crc_fd, CRC32PL_IOC_CLEAR);                 /* CRC 回到 0xFFFFFFFF */
+
+for (;;) {
+    ssize_t n = read(fd, io_buf, IO_BUF_SIZE);    /* 從 USB 檔案讀 1 MB */
+    if (n == 0) break;
+    for (ssize_t off = 0; off < n; ) {            /* 送給硬體，DMA 由 driver 處理 */
+        ssize_t w = write(crc_fd, io_buf + off, (size_t)(n - off));
+        off += w;
+    }
+}
+
+struct crc32pl_result res;
+ioctl(crc_fd, CRC32PL_IOC_GET, &res);             /* 等最後一段 DMA 完成，讀 CRC_RESULT */
+rep->crc   = res.crc;
+rep->hw_ms = res.hw_cycles / PL_CLK_MHZ / 1000.0; /* CYCLE_CNT ÷ 50 MHz */
+```
+
+#### ③ driver：ping-pong 送 DMA（`crc32_pl.c`，④ → ⑥）
+複製下一段到另一塊 buffer 時，上一段的 DMA 還在跑（3.7 節 AOV 的重疊）。
+```c
+static ssize_t crc32pl_write(struct file *f, const char __user *ubuf, size_t len, loff_t *off)
+{
+	...
+	while (done < len) {
+		size_t n = min(len - done, d->chunk);         /* 每段 chunk_kb（預設 1 MB） */
+		void *b = d->buf[d->cur];
+
+		if (copy_from_user(b, ubuf + done, n))        /* 上一段 DMA 進行中，同時複製這一段 */
+			{ ret = -EFAULT; break; }
+		ret = crc32pl_wait(d);                        /* 等上一段完成（中斷） */
+		if (ret)
+			break;
+		crc32pl_start(d, d->buf_phys[d->cur], n);     /* 啟動這一段 */
+		d->cur ^= 1;                                  /* 換另一塊 buffer */
+		d->total += n;
+		d->transfers++;
+		done += n;
+	}
+	...
+}
+
+static void crc32pl_start(struct crc32pl_dev *d, dma_addr_t phys, size_t len)
+{
+	reinit_completion(&d->done);
+	d->pending = true;
+	wmb();                                        /* 資料寫進記憶體後才啟動 DMA */
+	dma_wr(d, DMA_MM2S_SA, (u32)phys);            /* 來源實體位址 */
+	dma_wr(d, DMA_MM2S_LENGTH, (u32)len);         /* 寫入長度 = 開始傳輸 */
+}
+```
+
+#### ④ driver：中斷與取結果（`crc32_pl.c`，⑥ → ④）
+```c
+static irqreturn_t crc32pl_isr(int irq, void *data)
+{
+	struct crc32pl_dev *d = data;
+
+	if (!(crc_rd(d, CRC_REG_STATUS) & CRC_ST_DONE))
+		return IRQ_NONE;
+	crc_wr(d, CRC_REG_STATUS, CRC_ST_DONE);       /* W1C：清 DONE，irq 拉低 */
+	complete(&d->done);                           /* 叫醒 crc32pl_wait() */
+	return IRQ_HANDLED;
+}
+
+static int crc32pl_get(struct crc32pl_dev *d, struct crc32pl_result *r)
+{
+	int ret;
+
+	mutex_lock(&d->lock);
+	ret = crc32pl_wait(d);                        /* 等最後一段 */
+	r->crc         = crc_rd(d, CRC_REG_RESULT);   /* 0x08 */
+	r->bytes       = crc_rd(d, CRC_REG_BYTES);    /* 0x0C */
+	r->beats       = crc_rd(d, CRC_REG_BEATS);    /* 0x10 */
+	r->hw_cycles   = crc_rd(d, CRC_REG_CYCLES);   /* 0x14 */
+	r->transfers   = d->transfers;
+	r->total_bytes = d->total;
+	mutex_unlock(&d->lock);
+	return ret;
+}
+```
+
+#### ⑤ 狀態機：按鈕事件（`crc32-guard-fsm-pl.c`，⑤ → ①-a）
+```c
+for (;;) {
+    char line[64];
+    ssize_t r = read(dev_fd, line, sizeof(line) - 1);   /* 阻塞到有按鈕："btn=1 count=3" */
+    line[r] = '\0';
+    sscanf(line, "btn=%d count=%u", &btn, &cnt);
+
+    if (btn == 1) {                                     /* 驗證 */
+        compute_file_crc32(file_path, &engine, &latest_crc);   /* PL（或 PS / both） */
+        if (state == STATE_INIT || !has_baseline) {
+            baseline_crc = latest_crc;  save_baseline(baseline_crc);
+            state = STATE_SAFE;  set_led_mode(dev_fd, LED_ON);
+        } else if (latest_crc == baseline_crc) {
+            state = STATE_SAFE;  set_led_mode(dev_fd, LED_ON);
+        } else {
+            state = STATE_ALARM; set_led_mode(dev_fd, LED_BLINK);
+        }
+    } else if (btn == 2 && state == STATE_ALARM) {      /* 解除警報，保留舊基準 */
+        state = STATE_UNTRUSTED; set_led_mode(dev_fd, LED_OFF);
+    } else if (btn == 3 && state == STATE_ALARM) {      /* 信任修改，更新基準 */
+        baseline_crc = latest_crc;  save_baseline(baseline_crc);
+        state = STATE_SAFE;  set_led_mode(dev_fd, LED_ON);
+    }                                                   /* 其他狀態下按鈕 2 / 3 忽略 */
+}
+```
+
+#### ⑥ 按鈕中斷（`crc32-gpio-ctrl.c`，PS 組員，⑨ → ⑤）
+```c
+isr = ioread32(d->btn_base + XGPIO_IPISR_OFF);           /* 0x120：哪個 channel 中斷 */
+if (!(isr & XGPIO_CH1_IRQ_MASK))
+    return IRQ_NONE;
+btn_raw = ioread32(d->btn_base + XGPIO_DATA_OFF);        /* 0x00：按鈕狀態 */
+iowrite32(isr & XGPIO_CH1_IRQ_MASK, d->btn_base + XGPIO_IPISR_OFF);   /* W1C */
+
+btn_num = decode_button_press(btn_raw);
+d->last_btn = btn_num;  d->event_count++;  d->event_ready = 1;
+wake_up_interruptible(&d->wq);                           /* 叫醒 c32_gpio_read() */
+```
+
+#### ⑦ CPU 佔用率（`crc32-guard-fsm-pl.c`，5.6 節）
+```c
+static double cpu_ms_now(void)                  /* 這個行程用掉的 CPU 時間（睡眠不算） */
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+}
+/* CPU% = (cpu_ms_now() − c0) ÷ 經過時間（CLOCK_MONOTONIC） × 100 */
+```
+
+完整程式碼在 `sw/linux/` 目錄。
 
 ---
 
