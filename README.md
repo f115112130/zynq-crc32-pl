@@ -790,7 +790,7 @@ stateDiagram-v2
 - **CPU 釋放**：SW 版 CPU 100%；PL 版 1MB / 50MB 只用 21% / 28%（只花在把資料複製到 DMA buffer），其餘時間 CPU 可做別的事。
 - **小檔案的交叉點**：1KB 時 PL 反而較慢（0.53x），因為系統呼叫、啟動 DMA、等中斷的固定成本（約 0.02 ms）大於計算本身；1MB 起 PL 明顯較快。
 - **中斷次數**：`/proc/interrupts` 中 crc32pl（GIC 62）共 171 次 = 自我測試 1 + 1KB 10 + 1MB 10 + 50MB 3×50 段，與 driver 每 1 MB 一次 DMA 傳輸的設計相符。
-- **進一步加速**：IP 已是瓶頸（4 B/clock），把 FCLK_CLK0 提高到 100 MHz，理論可再快約 2 倍（需確認 timing）。
+- **進一步加速**：IP 已是瓶頸（4 B/clock），把 FCLK_CLK0 提高到 100 MHz，理論可再快約 2 倍；5.3-2 節 WNS +11.081 ns 顯示時序有足夠餘裕。
 
 - **SW**：PS Cortex-A9 跑 256-entry 查表法（同 `compute_crc32()`）。
 - **PL 端到端**：包含 `copy_from_user` 到 DMA buffer、DMA、等中斷、讀結果。
@@ -824,18 +824,49 @@ stateDiagram-v2
 **RAM 對照組**（第一次測時隨身碟沒被認到，檔案其實放在 RAM 的 `/mnt/usb`）：50 MB PS 830.9 ms vs PL 262.1 ms（3.17x），TotalTime 997 ms vs 272 ms（3.67x），和上表暖快取一致，可當作「沒有 USB 瓶頸」的上限。
 
 ### 5.2 Area
-加入 PL 前（`Final_SAMBA_CRC32_PL` 目前只有 PS + 2 個 AXI GPIO，2026-12-16 build）的基準：**621 LUT、822 FF、0 BRAM；Total On-Chip Power 1.663 W（Dynamic 1.526 W、Static 0.137 W）；WNS +13.483 ns**。加入 DMA + CRC32 IP 後再量一次，差值就是 PL 加速器的成本。
+Vivado 2018.3 implementation 後 `report_utilization -hierarchical`（2026-12-31，xc7z020clg484-1）。加入 PL 前（只有 PS + 2 個 AXI GPIO）的基準為 621 LUT、822 FF、0 BRAM。
 
-| 資源 | Yosys 估計（CRC32 IP 本身） | Vivado（CRC32 IP） | Vivado（axi_dma_0） | Zynq-7020 總量 |
-|---|---|---|---|---|
-| LUT | ≈ 319 | `TODO` | `TODO` | 53,200 |
-| FF | ≈ 169 | `TODO` | `TODO` | 106,400 |
-| BRAM | 0 | `TODO` | `TODO` | 140（36Kb） |
+| Instance | 用途 | LUT | 其中 LUTRAM | FF | RAMB36 |
+|---|---|---|---|---|---|
+| **crc32_axis_0** | ⑥ CRC32 IP（本組設計） | **258** | 0 | **169** | 0 |
+| axi_dma_0 | DMA（MM2S） | 491 | 0 | 738 | 1 |
+| axi_smc | SmartConnect（DMA → HP0） | 605 | 80 | 822 | 0 |
+| axi_gpio_0 | ⑨ 按鈕 | 65 | 0 | 99 | 0 |
+| axi_gpio_1 | ⑨ LED | 33 | 0 | 36 | 0 |
+| rst_ps7_0_50M | reset | 16 | 0 | 33 | 0 |
+| processing_system7_0、xlconcat_0 | PS7（硬體）、中斷合併 | 0 | 0 | 0 | 0 |
+| **整個設計** | | **2,040** | 80 | **2,557** | **1** |
+| Zynq-7020 總量 | | 53,200 | 17,400 | 106,400 | 140 |
+| **佔用率** | | **3.83%** | 0.46% | **2.40%** | **0.71%** |
 
-Vivado：Open Implemented Design → Report Utilization → 依階層（Hierarchy）看 `crc32_axis_0`、`axi_dma_0`。
+**分析：**
+- **CRC32 IP 很小**：258 LUT（0.48%）、169 FF（0.16%）、不用 BRAM / DSP。查表法每 clock 要處理 4 bytes，但 RTL 把 4 次查表展開成組合邏輯的 XOR 網路，不需要 256 格的記憶體表。Yosys 預估 ≈319 LUT / 169 FF，FF 與實際完全相同（32-bit CRC 暫存器 + 計數器 + AXI-Lite 暫存器）。
+- **搬資料的成本比算 CRC 大**：DMA + SmartConnect 共 1,096 LUT、1,560 FF、1 個 BRAM（DMA 的 FIFO），是 CRC IP 的 4 倍以上。加速器的面積大部分花在「把資料從 DDR 送進 PL」。
+- **加入 PL 後的增量**：2,040 − 621 = **+1,419 LUT**、2,557 − 822 = **+1,735 FF**、+1 BRAM，仍只用了晶片不到 4%，剩下的空間足夠再放更寬（8 bytes/clock）的 CRC 核心或其他加速器。
 
 ### 5.3 Power
-Vivado：Report Power，記錄 Total On-Chip Power、PS7、以及 `crc32_axis_0` / `axi_dma_0` 的 Dynamic Power：`TODO`
+`report_power`（vectorless，Confidence Level：Low），Junction Temperature 44.3 °C。
+
+| | 加入 PL 前 | 加入 PL 後 | 差異 |
+|---|---|---|---|
+| Total On-Chip Power | 1.663 W | **1.670 W** | **+0.007 W（+0.4%）** |
+| Dynamic | 1.526 W | 1.533 W | +0.007 W |
+| Device Static | 0.137 W | 0.138 W | +0.001 W |
+
+- 功耗幾乎都來自 PS7（ARM、DDR 控制器），PL 加速器只多 **約 7 mW**。
+- 以 50 MB 暖快取為例：PS 版 CPU 100% 算 970 ms，PL 版 271 ms 完成且 CPU 只用 88%（等中斷時可睡眠），用多 0.4% 的功耗換到 3.6 倍的速度，**每次驗證的能量明顯較低**。
+- vectorless 估計沒有實際切換率，數字屬於估計值；要更準可用模擬產生的 SAIF 檔重新分析。
+
+### 5.3-2 Timing
+`report_timing_summary`，FCLK_CLK0 = 50 MHz（週期 20 ns）：
+
+| | 加入 PL 前 | 加入 PL 後 |
+|---|---|---|
+| WNS（setup） | +13.483 ns | **+11.081 ns** |
+| WHS（hold） | — | +0.041 ns |
+| 失敗路徑 | 0 | **0**（共 7,303 個 endpoint） |
+
+- 時序完全通過。最長路徑約 20 − 11.081 ≈ 8.9 ns，粗估可跑到約 110 MHz，所以 5.1 節提到的「FCLK 提高到 100 MHz、50 MB 純硬體時間減半到 ≈131 ms」是可行的（需重新 implementation 確認）。
 
 ### 5.4 改進方向
 - driver 改用 `mmap` 讓程式直接把檔案讀進 DMA buffer，省掉一次 `copy_from_user`。
