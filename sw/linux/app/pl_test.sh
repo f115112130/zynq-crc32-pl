@@ -93,7 +93,12 @@ create mask = 0666
 directory mask = 0777
 EOF
     testparm -s >/dev/null 2>&1 && ok "smb.conf 語法正確" || warn "testparm 有警告，請執行 testparm -s 查看"
+    # 主機名稱 crc32_pl_linux 不在 /etc/hosts 時，smbd 每次登入都會查 DNS 失敗
+    grep -q "$(hostname)" /etc/hosts 2>/dev/null || echo "127.0.1.1 $(hostname)" >> /etc/hosts
+    # init 腳本的 stop 只看 pid 檔，舊的 smbd 可能沒被停掉而沿用舊密碼 → 直接全部結束再啟動
     /etc/init.d/samba stop  >/dev/null 2>&1
+    killall smbd nmbd >/dev/null 2>&1
+    sleep 1
     /etc/init.d/samba start >/dev/null 2>&1
     sleep 1
     if ps | grep -v grep | grep -q smbd; then ok "smbd 已啟動"; else fail "smbd 沒有啟動"; fi
