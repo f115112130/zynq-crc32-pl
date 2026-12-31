@@ -369,6 +369,14 @@ API：
 | method | 由 ③ 設定成 host 模式 → 偵測 / 列舉裝置 → 依 USB 協定以 DMA 傳輸區塊資料 |
 | use case | 插入隨身碟 → 板子出現 `/dev/sda1` |
 
+暫存器 / 訊號（API）：
+
+| 介面 | inputs | outputs |
+|---|---|---|
+| EHCI 暫存器 0xE000_2000 | ③ 寫入的命令、descriptor 位址 | 狀態、port 狀態 |
+| ULPI（MIO 28..39）→ USB3320 PHY | 隨身碟 USB 訊號 | 開機訊息 `Found SMSC USB3320 ULPI transceiver` |
+| 中斷 GIC 53 | 傳輸完成 / 裝置插拔 | 通知 ③ |
+
 #### ⑧ Ethernet（Zynq hard IP）— PS7 GEM0
 | 項目 | 內容 |
 |---|---|
