@@ -240,7 +240,7 @@ static int compute_file_crc32_pl(const char *path, struct crc_report *rep)
     int fd = open(path, O_RDONLY);
     if (fd < 0) {
         perror("open target file");
-        return -1;
+        return -2;   /* 檔案問題，不是 PL 問題 */
     }
     if (flock(fd, LOCK_SH) != 0) {
         perror("flock target file");
@@ -324,9 +324,18 @@ static int compute_file_crc32(const char *path, enum crc_engine *engine, uint32_
     memset(&sw, 0, sizeof(sw));
 
     if (*engine != ENGINE_SW) {
-        if (compute_file_crc32_pl(path, &pl) != 0) {
-            fprintf(stderr, "[WARN] PL CRC32 failed -> fallback to PS software CRC32\n");
-            *engine = ENGINE_SW;
+        int r = compute_file_crc32_pl(path, &pl);
+        if (r == -2)                       /* 檔案不存在 / 打不開：不要因此改用 PS */
+            return -1;
+        if (r != 0) {
+            fprintf(stderr, "[WARN] PL CRC32 failed -> fallback to PS software CRC32 (this time)\n");
+            /* 只有這次改用 PS，*engine 不改，下次仍先用 PL */
+            if (compute_file_crc32_sw(path, &sw) != 0)
+                return -1;
+            printf("[CRC32-PS] File=%s Size=%llu bytes CalcTime=%.3f ms TotalTime=%.3f ms CPU=%.0f%% CRC=0x%08X\n",
+                   path, (unsigned long long)sw.bytes, sw.calc_ms, sw.total_ms, sw.cpu_pct, sw.crc);
+            *out_crc = sw.crc;
+            return 0;
         } else {
             printf("[CRC32-PL] File=%s Size=%llu bytes CalcTime=%.3f ms HwTime=%.3f ms "
                    "DMA=%u TotalTime=%.3f ms CPU=%.0f%% CRC=0x%08X\n",
